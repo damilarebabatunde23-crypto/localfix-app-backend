@@ -502,10 +502,14 @@ def users_list_view(request):
         qs = qs.exclude(email__iexact=exclude_email)
 
     following_set = set()
+    followers_of_viewer_set = set()
     team_set = set()
     if viewer_email:
         following_set = set(
             e.lower() for e in UserFollow.objects.filter(follower_email__iexact=viewer_email).values_list('following_email', flat=True)
+        )
+        followers_of_viewer_set = set(
+            e.lower() for e in UserFollow.objects.filter(following_email__iexact=viewer_email).values_list('follower_email', flat=True)
         )
         team_set = set(
             e.lower() for e in TeamMember.objects.filter(employer_email__iexact=viewer_email).values_list('employee_email', flat=True)
@@ -521,6 +525,7 @@ def users_list_view(request):
         item = UserProfileSerializer(u).data
         em = u.email.lower()
         item['is_following'] = em in following_set
+        item['follows_me'] = em in followers_of_viewer_set
         item['in_my_team'] = em in team_set
         item['followers_count'] = follower_counts.get(em, 0)
         data.append(item)
@@ -873,10 +878,14 @@ def feed_view(request):
             p.email.lower(): p for p in UserProfile.objects.all()
         }
         following_set = set()
+        followers_of_me_set = set()
         team_set = set()
         if user_email:
             following_set = set(
                 e.lower() for e in UserFollow.objects.filter(follower_email__iexact=user_email).values_list('following_email', flat=True)
+            )
+            followers_of_me_set = set(
+                e.lower() for e in UserFollow.objects.filter(following_email__iexact=user_email).values_list('follower_email', flat=True)
             )
             team_set = set(
                 e.lower() for e in TeamMember.objects.filter(employer_email__iexact=user_email).values_list('employee_email', flat=True)
@@ -899,6 +908,7 @@ def feed_view(request):
             item['author_is_company'] = is_company
             item['author_role'] = author_prof.role if author_prof else 'Customer'
             item['author_is_following'] = em in following_set
+            item['author_follows_me'] = em in followers_of_me_set
             item['author_in_my_team'] = em in team_set
             item['author_followers_count'] = follower_counts.get(em, 0)
             if author_prof and author_prof.avatar_url:
@@ -1466,10 +1476,20 @@ def stories_view(request):
         active_stories = UserStory.objects.filter(expires_at__gt=now).order_by('-created_at')
         profiles_by_email = {p.email.lower(): p for p in UserProfile.objects.all()}
         following_set = set()
+        team_set = set()
         if viewer_email:
             following_set = set(
                 e.lower() for e in UserFollow.objects.filter(follower_email__iexact=viewer_email).values_list('following_email', flat=True)
             )
+            emp_emails = set(
+                e.lower() for e in TeamMember.objects.filter(employer_email__iexact=viewer_email).values_list('employee_email', flat=True)
+            )
+            boss_emails = set(
+                e.lower() for e in TeamMember.objects.filter(employee_email__iexact=viewer_email).values_list('employer_email', flat=True)
+            )
+            team_set = emp_emails | boss_emails
+            allowed_authors = following_set | team_set | {viewer_email}
+            active_stories = [s for s in active_stories if (s.author_email or '').strip().lower() in allowed_authors]
         items = [_serialize_story(s, profiles_by_email, following_set, now) for s in active_stories]
         return Response({'success': True, 'stories': items})
 
@@ -1672,6 +1692,9 @@ def notifications_view(request):
         )
     qs = Notification.objects.filter(recipient_email__iexact=my_email)[:60]
     unread_count = Notification.objects.filter(recipient_email__iexact=my_email, is_read=False).count()
+    following_set = set(
+        e.lower() for e in UserFollow.objects.filter(follower_email__iexact=my_email).values_list('following_email', flat=True)
+    )
     items = [
         {
             'id': n.id,
@@ -1683,6 +1706,7 @@ def notifications_view(request):
             'body': n.body,
             'ref_id': n.ref_id,
             'is_read': n.is_read,
+            'is_following_actor': (n.actor_email or '').strip().lower() in following_set,
             'created_at': n.created_at.isoformat(),
         }
         for n in qs
@@ -1748,6 +1772,12 @@ def _serialize_live_stream(session, following_set=None, team_set=None, profiles_
             events = []
     except Exception:
         events = []
+    try:
+        guest_requests = json.loads(session.guest_requests_json or '[]')
+        if not isinstance(guest_requests, list):
+            guest_requests = []
+    except Exception:
+        guest_requests = []
     return {
         'id': session.id,
         'host_email': session.host_email,
@@ -1765,6 +1795,14 @@ def _serialize_live_stream(session, following_set=None, team_set=None, profiles_
         'gift_coins': session.gift_coins,
         'comments': comments[-50:],
         'events': events[-40:],
+        'cohost_mode': session.cohost_mode or 'none',
+        'cohost_email': session.cohost_email or '',
+        'cohost_name': session.cohost_name or '',
+        'cohost_avatar': session.cohost_avatar or '',
+        'battle_host_points': session.battle_host_points,
+        'battle_guest_points': session.battle_guest_points,
+        'battle_ends_at': session.battle_ends_at.isoformat() if session.battle_ends_at else None,
+        'guest_requests': guest_requests[-20:],
         'started_at': session.started_at.isoformat(),
         'last_heartbeat_at': session.last_heartbeat_at.isoformat(),
         'is_following': em in (following_set or set()),
@@ -2015,10 +2053,22 @@ def live_stream_interact_view(request, stream_id):
         gift_emoji = (request.data.get('gift_emoji') or '🔧').strip()
         coins = max(1, int(request.data.get('coins') or 10))
         tier = (request.data.get('tier') or ('mega' if coins >= 10000 else ('epic' if coins >= 1000 else 'standard'))).strip()
+        target = (request.data.get('target') or 'host').strip().lower()
         session.gift_coins += coins
+        update_fields = ['gift_coins', 'comments_json', 'events_json']
+        target_label = ''
+        if session.cohost_mode == 'battle':
+            if target == 'guest':
+                session.battle_guest_points += coins
+                update_fields.append('battle_guest_points')
+                target_label = f' to {session.cohost_name or "Challenger"}'
+            else:
+                session.battle_host_points += coins
+                update_fields.append('battle_host_points')
+                target_label = f' to {session.host_name}'
         comments.append({
             'user': user_name,
-            'text': f'sent {gift_emoji} {gift_name} ({coins} coins)!',
+            'text': f'sent {gift_emoji} {gift_name} ({coins} coins){target_label}!',
             'is_gift': True,
         })
         events.append({
@@ -2029,10 +2079,11 @@ def live_stream_interact_view(request, stream_id):
             'gift_emoji': gift_emoji,
             'coins': coins,
             'tier': tier,
+            'target': target,
         })
         session.comments_json = json.dumps(comments[-60:])
         session.events_json = json.dumps(events[-50:])
-        session.save(update_fields=['gift_coins', 'comments_json', 'events_json'])
+        session.save(update_fields=update_fields)
     elif text:
         comments.append({'user': user_name, 'text': text[:300], 'is_gift': False})
         session.comments_json = json.dumps(comments[-60:])
@@ -2146,6 +2197,152 @@ def live_webrtc_peer_detail_view(request, stream_id, viewer_id):
     if not peer:
         return Response({'success': False, 'error': 'Peer not found.'}, status=status.HTTP_404_NOT_FOUND)
     return Response({'success': True, 'peer': _serialize_live_peer(peer)})
+
+
+# ---- LIVE STREAM GUEST TALK (NO BATTLE) & PK BATTLE REQUESTS ----
+
+@api_view(['POST'])
+def live_guest_request_view(request, stream_id):
+    session = LiveStreamSession.objects.filter(id=stream_id, is_active=True).first()
+    if not session:
+        return Response({'success': False, 'error': 'Live stream not active.'}, status=status.HTTP_404_NOT_FOUND)
+    email = (request.data.get('email') or '').strip().lower()
+    name = (request.data.get('name') or email.split('@')[0] or 'Viewer').strip()
+    avatar = (request.data.get('avatar') or '').strip()
+    mode = (request.data.get('mode') or 'talk').strip().lower()
+    if mode not in ('talk', 'battle'):
+        mode = 'talk'
+    if not email:
+        return Response({'success': False, 'error': 'email is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        reqs = json.loads(session.guest_requests_json or '[]')
+        if not isinstance(reqs, list):
+            reqs = []
+    except Exception:
+        reqs = []
+    reqs = [r for r in reqs if (r.get('email') or '').lower() != email]
+    reqs.append({
+        'email': email,
+        'name': name,
+        'avatar': avatar,
+        'mode': mode,
+        'requested_at': timezone.now().isoformat(),
+    })
+    session.guest_requests_json = json.dumps(reqs[-20:])
+
+    try:
+        comments = json.loads(session.comments_json or '[]')
+        if not isinstance(comments, list):
+            comments = []
+    except Exception:
+        comments = []
+    comments.append({
+        'user': name,
+        'text': 'requested to join PK Battle! ⚔️' if mode == 'battle' else 'requested to come up and talk! 🎙️',
+        'is_gift': False,
+    })
+    session.comments_json = json.dumps(comments[-60:])
+    session.save(update_fields=['guest_requests_json', 'comments_json'])
+    return Response({'success': True, 'stream': _serialize_live_stream(session)})
+
+
+@api_view(['POST'])
+def live_guest_respond_view(request, stream_id):
+    session = LiveStreamSession.objects.filter(id=stream_id, is_active=True).first()
+    if not session:
+        return Response({'success': False, 'error': 'Live stream not active.'}, status=status.HTTP_404_NOT_FOUND)
+    action = (request.data.get('action') or 'accept').strip().lower()  # accept | decline | remove | invite
+    guest_email = (request.data.get('guest_email') or '').strip().lower()
+    guest_name = (request.data.get('guest_name') or '').strip()
+    guest_avatar = (request.data.get('guest_avatar') or '').strip()
+    mode = (request.data.get('mode') or 'talk').strip().lower()
+    if mode not in ('talk', 'battle'):
+        mode = 'talk'
+
+    try:
+        reqs = json.loads(session.guest_requests_json or '[]')
+        if not isinstance(reqs, list):
+            reqs = []
+    except Exception:
+        reqs = []
+    try:
+        comments = json.loads(session.comments_json or '[]')
+        if not isinstance(comments, list):
+            comments = []
+    except Exception:
+        comments = []
+
+    if action == 'remove':
+        prev_name = session.cohost_name or 'Guest'
+        prev_mode = session.cohost_mode
+        session.cohost_mode = 'none'
+        session.cohost_email = ''
+        session.cohost_name = ''
+        session.cohost_avatar = ''
+        session.battle_host_points = 0
+        session.battle_guest_points = 0
+        session.battle_ends_at = None
+        comments.append({
+            'user': 'LocalFix Live',
+            'text': f'PK Battle with {prev_name} ended!' if prev_mode == 'battle' else f'{prev_name} left the stage.',
+            'is_gift': False,
+        })
+        session.comments_json = json.dumps(comments[-60:])
+        session.save(update_fields=[
+            'cohost_mode', 'cohost_email', 'cohost_name', 'cohost_avatar',
+            'battle_host_points', 'battle_guest_points', 'battle_ends_at', 'comments_json',
+        ])
+        return Response({'success': True, 'stream': _serialize_live_stream(session)})
+
+    if action == 'decline':
+        reqs = [r for r in reqs if (r.get('email') or '').lower() != guest_email]
+        session.guest_requests_json = json.dumps(reqs[-20:])
+        session.save(update_fields=['guest_requests_json'])
+        return Response({'success': True, 'stream': _serialize_live_stream(session)})
+
+    # accept or invite: bring guest up in Talk mode (no battle) OR PK Battle mode!
+    matched = next((r for r in reqs if (r.get('email') or '').lower() == guest_email), None)
+    if matched:
+        guest_name = guest_name or matched.get('name') or guest_email.split('@')[0]
+        guest_avatar = guest_avatar or matched.get('avatar') or ''
+        mode = request.data.get('mode') or matched.get('mode') or mode
+        reqs = [r for r in reqs if (r.get('email') or '').lower() != guest_email]
+    elif guest_email:
+        prof = UserProfile.objects.filter(email__iexact=guest_email).first()
+        if prof:
+            guest_name = guest_name or prof.name
+            guest_avatar = guest_avatar or prof.avatar_url
+
+    session.guest_requests_json = json.dumps(reqs[-20:])
+    session.cohost_mode = mode
+    session.cohost_email = guest_email
+    session.cohost_name = guest_name or 'Guest'
+    session.cohost_avatar = guest_avatar
+    if mode == 'battle':
+        session.battle_host_points = 0
+        session.battle_guest_points = 0
+        session.battle_ends_at = timezone.now() + timedelta(minutes=3)
+        comments.append({
+            'user': 'LocalFix Live',
+            'text': f'⚔️ PK BATTLE STARTED: {session.host_name} VS {session.cohost_name}! Send gifts to boost your side!',
+            'is_gift': True,
+        })
+    else:
+        session.battle_host_points = 0
+        session.battle_guest_points = 0
+        session.battle_ends_at = None
+        comments.append({
+            'user': 'LocalFix Live',
+            'text': f'🎙️ {session.cohost_name} joined the live stage to talk!',
+            'is_gift': False,
+        })
+    session.comments_json = json.dumps(comments[-60:])
+    session.save(update_fields=[
+        'guest_requests_json', 'cohost_mode', 'cohost_email', 'cohost_name', 'cohost_avatar',
+        'battle_host_points', 'battle_guest_points', 'battle_ends_at', 'comments_json',
+    ])
+    return Response({'success': True, 'stream': _serialize_live_stream(session)})
 
 
 # ---- LOCALFIX AI ASSISTANT (CLIENT & ARTISAN EXPERT CONCIERGE) ----
