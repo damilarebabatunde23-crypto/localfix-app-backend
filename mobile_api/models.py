@@ -34,6 +34,8 @@ class UserProfile(models.Model):
     is_company_verified = models.BooleanField(default=False)
     verified_plan = models.CharField(max_length=20, blank=True, default='')
     verified_until = models.DateTimeField(null=True, blank=True)
+    is_online = models.BooleanField(default=False)
+    last_seen_at = models.DateTimeField(null=True, blank=True)
     warning_count = models.PositiveIntegerField(default=0)
     locked_until = models.DateTimeField(null=True, blank=True)
     lock_reason = models.TextField(blank=True, default='')
@@ -309,3 +311,27 @@ class Notification(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+
+
+class LiveStreamSession(models.Model):
+    host_email = models.EmailField(db_index=True)
+    host_name = models.CharField(max_length=120)
+    host_avatar = models.TextField(blank=True, default='')
+    host_role = models.CharField(max_length=40, default='Member')
+    host_trade = models.CharField(max_length=120, blank=True, default='Verified Member')
+    host_city = models.CharField(max_length=160, blank=True, default='')
+    title = models.CharField(max_length=160, default='Live Fix & Q&A')
+    is_active = models.BooleanField(default=True, db_index=True)
+    viewer_count = models.PositiveIntegerField(default=1)
+    likes_count = models.PositiveIntegerField(default=0)
+    gift_coins = models.PositiveIntegerField(default=0)
+    comments_json = models.TextField(blank=True, default='[]')
+    started_at = models.DateTimeField(auto_now_add=True)
+    last_heartbeat_at = models.DateTimeField(auto_now_add=True)
+    ended_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-started_at']
+
+    def __str__(self):
+        return f'LIVE: {self.host_name} - {self.title} (active={self.is_active})'

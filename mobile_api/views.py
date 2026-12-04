@@ -37,6 +37,7 @@ from .models import (
     PaymentTransaction,
     ContentModerationLog,
     Notification,
+    LiveStreamSession,
 )
 from .serializers import (
     UserProfileSerializer,
@@ -193,6 +194,10 @@ def auth_login(request):
             {'success': False, 'error': 'Incorrect password. Please try again.'},
             status=status.HTTP_401_UNAUTHORIZED,
         )
+
+    profile.is_online = True
+    profile.last_seen_at = timezone.now()
+    profile.save(update_fields=['is_online', 'last_seen_at'])
 
     token = f'lf_{secrets.token_urlsafe(32)}'
     return Response({'success': True, 'token': token, 'user': UserProfileSerializer(profile).data})
@@ -1137,6 +1142,14 @@ def chat_conversations_view(request):
                 receiver_email__iexact=my_email,
                 is_read=False,
             ).exclude(sender_email__iexact=my_email).count()
+            is_online_now = False
+            last_seen_iso = None
+            if profile:
+                last_seen_iso = profile.last_seen_at.isoformat() if profile.last_seen_at else (
+                    profile.updated_at.isoformat() if profile.updated_at else None
+                )
+                if profile.is_online and profile.last_seen_at:
+                    is_online_now = (timezone.now() - profile.last_seen_at) <= timedelta(seconds=120)
             seen[other_email] = {
                 'counterpart_email': other_email,
                 'counterpart_name': 'Saved Messages (You)' if other_email == my_email else (profile.name if profile else other_name),
@@ -1144,6 +1157,8 @@ def chat_conversations_view(request):
                 'counterpart_account_role': profile.role if profile else 'Customer',
                 'counterpart_avatar': profile.avatar_url if profile else '',
                 'counterpart_is_verified': is_verified,
+                'counterpart_is_online': is_online_now,
+                'counterpart_last_seen_at': last_seen_iso,
                 'unread_count': unread_in_conv,
                 'last_message': preview,
                 'last_message_time': m.created_at.isoformat(),
@@ -1649,6 +1664,11 @@ def notifications_view(request):
     my_email = (request.query_params.get('email') or '').strip().lower()
     if not my_email:
         return Response({'success': True, 'unread_count': 0, 'notifications': []})
+    if (request.query_params.get('active') or '').strip() == '1':
+        UserProfile.objects.filter(email__iexact=my_email).update(
+            is_online=True,
+            last_seen_at=timezone.now(),
+        )
     qs = Notification.objects.filter(recipient_email__iexact=my_email)[:60]
     unread_count = Notification.objects.filter(recipient_email__iexact=my_email, is_read=False).count()
     items = [
@@ -1679,6 +1699,303 @@ def notifications_mark_read_view(request):
         Notification.objects.filter(recipient_email__iexact=my_email, is_read=False).update(is_read=True)
     unread_count = Notification.objects.filter(recipient_email__iexact=my_email, is_read=False).count() if my_email else 0
     return Response({'success': True, 'unread_count': unread_count})
+
+
+# ---- REAL-TIME USER PRESENCE (ONLINE / OFFLINE + LAST SEEN) ----
+
+@api_view(['POST'])
+def presence_update_view(request):
+    email = (request.data.get('email') or request.headers.get('X-User-Email') or '').strip().lower()
+    if not email:
+        return Response({'success': False, 'error': 'email is required.'}, status=status.HTTP_400_BAD_REQUEST)
+    is_online = bool(request.data.get('is_online', True))
+    now = timezone.now()
+    profile = UserProfile.objects.filter(email__iexact=email).first()
+    if not profile:
+        return Response({'success': False, 'error': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
+    profile.is_online = is_online
+    profile.last_seen_at = now
+    profile.save(update_fields=['is_online', 'last_seen_at'])
+    return Response({
+        'success': True,
+        'is_online': is_online,
+        'last_seen_at': now.isoformat(),
+    })
+
+
+# ---- REAL-TIME LIVE STREAMS (DISCOVERY, HOSTING, VIEWER SYNC & FOLLOWER/TEAM ALERTS) ----
+
+def _serialize_live_stream(session, following_set=None, team_set=None, profiles_by_email=None):
+    em = (session.host_email or '').strip().lower()
+    prof = (profiles_by_email or {}).get(em)
+    is_verified = False
+    if prof:
+        is_verified = bool(
+            prof.is_company_verified
+            or em.endswith('@localfix.com')
+            or (prof.verified_until and prof.verified_until > timezone.now())
+        )
+    try:
+        comments = json.loads(session.comments_json or '[]')
+        if not isinstance(comments, list):
+            comments = []
+    except Exception:
+        comments = []
+    return {
+        'id': session.id,
+        'host_email': session.host_email,
+        'host_name': (prof.name if prof and prof.name else session.host_name),
+        'host_avatar': (prof.avatar_url if prof and prof.avatar_url else session.host_avatar),
+        'host_role': (prof.role if prof else session.host_role),
+        'host_trade': (prof.trade if prof and prof.trade else session.host_trade),
+        'host_city': (prof.city if prof and prof.city else session.host_city),
+        'host_is_verified': is_verified,
+        'title': session.title,
+        'is_active': session.is_active,
+        'viewer_count': session.viewer_count,
+        'likes_count': session.likes_count,
+        'gift_coins': session.gift_coins,
+        'comments': comments[-50:],
+        'started_at': session.started_at.isoformat(),
+        'last_heartbeat_at': session.last_heartbeat_at.isoformat(),
+        'is_following': em in (following_set or set()),
+        'in_my_team': em in (team_set or set()),
+    }
+
+
+@api_view(['GET'])
+def live_streams_list_view(request):
+    viewer_email = (request.query_params.get('viewerEmail') or request.query_params.get('email') or '').strip().lower()
+    cutoff = timezone.now() - timedelta(seconds=120)
+    # Auto-expire stale streams whose host stopped sending heartbeats
+    LiveStreamSession.objects.filter(is_active=True, last_heartbeat_at__lt=cutoff).update(
+        is_active=False,
+        ended_at=timezone.now(),
+    )
+    active_qs = LiveStreamSession.objects.filter(is_active=True).order_by('-started_at')
+
+    following_set = set()
+    team_set = set()
+    if viewer_email:
+        following_set = set(
+            e.lower() for e in UserFollow.objects.filter(follower_email__iexact=viewer_email).values_list('following_email', flat=True)
+        )
+        # Include both employees I added to My Team AND employers who added me to their team
+        emp_emails = set(
+            e.lower() for e in TeamMember.objects.filter(employer_email__iexact=viewer_email).values_list('employee_email', flat=True)
+        )
+        boss_emails = set(
+            e.lower() for e in TeamMember.objects.filter(employee_email__iexact=viewer_email).values_list('employer_email', flat=True)
+        )
+        team_set = emp_emails | boss_emails
+
+    host_emails = [s.host_email.lower() for s in active_qs]
+    profiles_by_email = {p.email.lower(): p for p in UserProfile.objects.filter(email__in=host_emails)}
+
+    items = [
+        _serialize_live_stream(s, following_set=following_set, team_set=team_set, profiles_by_email=profiles_by_email)
+        for s in active_qs
+    ]
+    return Response({'success': True, 'count': len(items), 'streams': items})
+
+
+@api_view(['POST'])
+def live_stream_start_view(request):
+    host_email = (request.data.get('host_email') or request.headers.get('X-User-Email') or '').strip().lower()
+    if not host_email:
+        return Response({'success': False, 'error': 'host_email is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    profile = UserProfile.objects.filter(email__iexact=host_email).first()
+    host_name = (request.data.get('host_name') or (profile.name if profile else host_email.split('@')[0])).strip()
+    host_avatar = (request.data.get('host_avatar') or (profile.avatar_url if profile else '')).strip()
+    host_role = (request.data.get('host_role') or (profile.role if profile else 'Member')).strip()
+    host_trade = (request.data.get('host_trade') or (profile.trade if profile else 'Verified Member')).strip()
+    host_city = (request.data.get('host_city') or (profile.city if profile else '')).strip()
+    title = (request.data.get('title') or f'Live Fix with {host_name}').strip()[:160]
+
+    now = timezone.now()
+    # Mark host online
+    if profile:
+        profile.is_online = True
+        profile.last_seen_at = now
+        profile.save(update_fields=['is_online', 'last_seen_at'])
+
+    # End any previous active stream by this host
+    LiveStreamSession.objects.filter(host_email__iexact=host_email, is_active=True).update(
+        is_active=False,
+        ended_at=now,
+    )
+
+    initial_comments = [
+        {
+            'user': 'LocalFix Live',
+            'text': f'{host_name} just went LIVE! Tap Heart to send likes or Gift to send Worker Tools!',
+            'is_gift': False,
+        }
+    ]
+    session = LiveStreamSession.objects.create(
+        host_email=host_email,
+        host_name=host_name,
+        host_avatar=host_avatar,
+        host_role=host_role,
+        host_trade=host_trade,
+        host_city=host_city,
+        title=title,
+        is_active=True,
+        viewer_count=1,
+        likes_count=0,
+        gift_coins=0,
+        comments_json=json.dumps(initial_comments),
+        last_heartbeat_at=now,
+    )
+
+    # Notify ALL followers, people the host follows (so if your follower goes live you know!),
+    # AND ALL team connections (employers who added host + team members host added)
+    follower_emails = set(
+        e.lower() for e in UserFollow.objects.filter(following_email__iexact=host_email).values_list('follower_email', flat=True)
+    )
+    following_emails = set(
+        e.lower() for e in UserFollow.objects.filter(follower_email__iexact=host_email).values_list('following_email', flat=True)
+    )
+    employer_emails = set(
+        e.lower() for e in TeamMember.objects.filter(employee_email__iexact=host_email).values_list('employer_email', flat=True)
+    )
+    employee_emails = set(
+        e.lower() for e in TeamMember.objects.filter(employer_email__iexact=host_email).values_list('employee_email', flat=True)
+    )
+    recipients = (follower_emails | following_emails | employer_emails | employee_emails) - {host_email}
+
+    for rec in recipients:
+        if rec in employer_emails or rec in employee_emails:
+            relation = 'Your team member'
+        elif rec in follower_emails:
+            relation = 'Someone you follow'
+        else:
+            relation = 'Your follower'
+        _push_notification(
+            recipient_email=rec,
+            actor_email=host_email,
+            actor_name=host_name,
+            notif_type='live',
+            title=f'🔴 {host_name} is LIVE now!',
+            body=f'{relation} started a live stream: "{title}". Tap to watch live!',
+            ref_id=str(session.id),
+        )
+
+    profiles_by_email = {host_email: profile} if profile else {}
+    return Response(
+        {
+            'success': True,
+            'notified_count': len(recipients),
+            'stream': _serialize_live_stream(session, profiles_by_email=profiles_by_email),
+        },
+        status=status.HTTP_201_CREATED,
+    )
+
+
+@api_view(['GET'])
+def live_stream_detail_view(request, stream_id):
+    session = LiveStreamSession.objects.filter(id=stream_id).first()
+    if not session:
+        return Response({'success': False, 'error': 'Live stream not found.'}, status=status.HTTP_404_NOT_FOUND)
+    cutoff = timezone.now() - timedelta(seconds=120)
+    if session.is_active and session.last_heartbeat_at < cutoff:
+        session.is_active = False
+        session.ended_at = timezone.now()
+        session.save(update_fields=['is_active', 'ended_at'])
+    prof = UserProfile.objects.filter(email__iexact=session.host_email).first()
+    profiles_by_email = {session.host_email.lower(): prof} if prof else {}
+    return Response({'success': True, 'stream': _serialize_live_stream(session, profiles_by_email=profiles_by_email)})
+
+
+@api_view(['POST'])
+def live_stream_heartbeat_view(request, stream_id):
+    session = LiveStreamSession.objects.filter(id=stream_id, is_active=True).first()
+    if not session:
+        return Response({'success': False, 'error': 'Live stream ended.'}, status=status.HTTP_404_NOT_FOUND)
+    now = timezone.now()
+    session.last_heartbeat_at = now
+    session.save(update_fields=['last_heartbeat_at'])
+    UserProfile.objects.filter(email__iexact=session.host_email).update(is_online=True, last_seen_at=now)
+    return Response({'success': True, 'stream': _serialize_live_stream(session)})
+
+
+@api_view(['POST'])
+def live_stream_join_view(request, stream_id):
+    session = LiveStreamSession.objects.filter(id=stream_id, is_active=True).first()
+    if not session:
+        return Response({'success': False, 'error': 'Live stream is no longer active.'}, status=status.HTTP_404_NOT_FOUND)
+    viewer_name = (request.data.get('viewer_name') or '').strip()
+    session.viewer_count = max(1, session.viewer_count + 1)
+    if viewer_name:
+        try:
+            comments = json.loads(session.comments_json or '[]')
+        except Exception:
+            comments = []
+        comments.append({'user': viewer_name, 'text': 'joined the live stream 👋', 'is_gift': False})
+        session.comments_json = json.dumps(comments[-60:])
+    session.save(update_fields=['viewer_count', 'comments_json'])
+    return Response({'success': True, 'stream': _serialize_live_stream(session)})
+
+
+@api_view(['POST'])
+def live_stream_leave_view(request, stream_id):
+    session = LiveStreamSession.objects.filter(id=stream_id).first()
+    if not session:
+        return Response({'success': True})
+    session.viewer_count = max(1, session.viewer_count - 1)
+    session.save(update_fields=['viewer_count'])
+    return Response({'success': True, 'viewer_count': session.viewer_count})
+
+
+@api_view(['POST'])
+def live_stream_interact_view(request, stream_id):
+    session = LiveStreamSession.objects.filter(id=stream_id, is_active=True).first()
+    if not session:
+        return Response({'success': False, 'error': 'Live stream has ended.'}, status=status.HTTP_404_NOT_FOUND)
+    action = (request.data.get('action') or 'comment').strip().lower()
+    user_name = (request.data.get('user_name') or 'Viewer').strip()
+    text = (request.data.get('text') or '').strip()
+    try:
+        comments = json.loads(session.comments_json or '[]')
+        if not isinstance(comments, list):
+            comments = []
+    except Exception:
+        comments = []
+
+    if action == 'like':
+        count = max(1, min(int(request.data.get('count') or 1), 20))
+        session.likes_count += count
+        session.save(update_fields=['likes_count'])
+    elif action == 'gift':
+        gift_name = (request.data.get('gift_name') or 'Wrench').strip()
+        gift_emoji = (request.data.get('gift_emoji') or '🔧').strip()
+        coins = max(1, int(request.data.get('coins') or 10))
+        session.gift_coins += coins
+        comments.append({
+            'user': user_name,
+            'text': f'sent {gift_emoji} {gift_name} ({coins} coins)!',
+            'is_gift': True,
+        })
+        session.comments_json = json.dumps(comments[-60:])
+        session.save(update_fields=['gift_coins', 'comments_json'])
+    elif text:
+        comments.append({'user': user_name, 'text': text[:300], 'is_gift': False})
+        session.comments_json = json.dumps(comments[-60:])
+        session.save(update_fields=['comments_json'])
+
+    return Response({'success': True, 'stream': _serialize_live_stream(session)})
+
+
+@api_view(['POST'])
+def live_stream_end_view(request, stream_id):
+    session = LiveStreamSession.objects.filter(id=stream_id).first()
+    if not session:
+        return Response({'success': True})
+    session.is_active = False
+    session.ended_at = timezone.now()
+    session.save(update_fields=['is_active', 'ended_at'])
+    return Response({'success': True})
 
 
 # ---- LOCALFIX AI ASSISTANT (CLIENT & ARTISAN EXPERT CONCIERGE) ----

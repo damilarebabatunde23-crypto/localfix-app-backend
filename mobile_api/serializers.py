@@ -1,3 +1,4 @@
+from datetime import timedelta
 from django.utils import timezone
 from rest_framework import serializers
 from .models import (
@@ -14,6 +15,7 @@ from .models import (
 
 class UserProfileSerializer(serializers.ModelSerializer):
     is_verified = serializers.SerializerMethodField()
+    is_online = serializers.SerializerMethodField()
 
     class Meta:
         model = UserProfile
@@ -25,6 +27,11 @@ class UserProfileSerializer(serializers.ModelSerializer):
         if obj.verified_until and obj.verified_until > timezone.now():
             return True
         return False
+
+    def get_is_online(self, obj):
+        if not obj.is_online or not obj.last_seen_at:
+            return False
+        return (timezone.now() - obj.last_seen_at) <= timedelta(seconds=120)
 
 
 class PostCommentSerializer(serializers.ModelSerializer):
