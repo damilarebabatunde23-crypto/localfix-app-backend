@@ -50,6 +50,11 @@ urlpatterns = [
     path('live/<int:stream_id>/leave/', views.live_stream_leave_view, name='mobile-live-leave'),
     path('live/<int:stream_id>/interact/', views.live_stream_interact_view, name='mobile-live-interact'),
     path('live/<int:stream_id>/end/', views.live_stream_end_view, name='mobile-live-end'),
+    path('live/<int:stream_id>/webrtc/offer/', views.live_webrtc_offer_view, name='mobile-live-webrtc-offer'),
+    path('live/<int:stream_id>/webrtc/peers/', views.live_webrtc_peers_view, name='mobile-live-webrtc-peers'),
+    path('live/<int:stream_id>/webrtc/answer/', views.live_webrtc_answer_view, name='mobile-live-webrtc-answer'),
+    path('live/<int:stream_id>/webrtc/ice/', views.live_webrtc_ice_view, name='mobile-live-webrtc-ice'),
+    path('live/<int:stream_id>/webrtc/peer/<str:viewer_id>/', views.live_webrtc_peer_detail_view, name='mobile-live-webrtc-peer-detail'),
     path('artisans/nearby/', views.nearby_artisans_view, name='mobile-nearby-artisans'),
     path('escrow/', views.escrow_summary_view, name='mobile-escrow'),
 ]

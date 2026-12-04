@@ -38,6 +38,7 @@ from .models import (
     ContentModerationLog,
     Notification,
     LiveStreamSession,
+    LiveViewerPeer,
 )
 from .serializers import (
     UserProfileSerializer,
@@ -1741,6 +1742,12 @@ def _serialize_live_stream(session, following_set=None, team_set=None, profiles_
             comments = []
     except Exception:
         comments = []
+    try:
+        events = json.loads(session.events_json or '[]')
+        if not isinstance(events, list):
+            events = []
+    except Exception:
+        events = []
     return {
         'id': session.id,
         'host_email': session.host_email,
@@ -1754,8 +1761,10 @@ def _serialize_live_stream(session, following_set=None, team_set=None, profiles_
         'is_active': session.is_active,
         'viewer_count': session.viewer_count,
         'likes_count': session.likes_count,
+        'shares_count': session.shares_count,
         'gift_coins': session.gift_coins,
         'comments': comments[-50:],
+        'events': events[-40:],
         'started_at': session.started_at.isoformat(),
         'last_heartbeat_at': session.last_heartbeat_at.isoformat(),
         'is_following': em in (following_set or set()),
@@ -1849,8 +1858,7 @@ def live_stream_start_view(request):
         last_heartbeat_at=now,
     )
 
-    # Notify ALL followers, people the host follows (so if your follower goes live you know!),
-    # AND ALL team connections (employers who added host + team members host added)
+    # Notify team members, followers, people the host follows, AND other LocalFix users so everyone knows when someone goes live!
     follower_emails = set(
         e.lower() for e in UserFollow.objects.filter(following_email__iexact=host_email).values_list('follower_email', flat=True)
     )
@@ -1863,15 +1871,20 @@ def live_stream_start_view(request):
     employee_emails = set(
         e.lower() for e in TeamMember.objects.filter(employer_email__iexact=host_email).values_list('employee_email', flat=True)
     )
-    recipients = (follower_emails | following_emails | employer_emails | employee_emails) - {host_email}
+    all_user_emails = set(
+        e.lower() for e in UserProfile.objects.exclude(email__iexact=host_email).order_by('-last_seen_at')[:150].values_list('email', flat=True)
+    )
+    recipients = (follower_emails | following_emails | employer_emails | employee_emails | all_user_emails) - {host_email}
 
     for rec in recipients:
         if rec in employer_emails or rec in employee_emails:
             relation = 'Your team member'
         elif rec in follower_emails:
             relation = 'Someone you follow'
-        else:
+        elif rec in following_emails:
             relation = 'Your follower'
+        else:
+            relation = 'Live on LocalFix'
         _push_notification(
             recipient_email=rec,
             actor_email=host_email,
@@ -1962,23 +1975,64 @@ def live_stream_interact_view(request, stream_id):
             comments = []
     except Exception:
         comments = []
+    try:
+        events = json.loads(session.events_json or '[]')
+        if not isinstance(events, list):
+            events = []
+    except Exception:
+        events = []
+
+    next_event_id = (events[-1].get('id', 0) if events and isinstance(events[-1], dict) else 0) + 1
 
     if action == 'like':
         count = max(1, min(int(request.data.get('count') or 1), 20))
         session.likes_count += count
-        session.save(update_fields=['likes_count'])
+        events.append({
+            'id': next_event_id,
+            'type': 'like',
+            'user': user_name,
+            'count': count,
+        })
+        session.events_json = json.dumps(events[-50:])
+        session.save(update_fields=['likes_count', 'events_json'])
+    elif action == 'share':
+        session.shares_count += 1
+        comments.append({
+            'user': user_name,
+            'text': 'shared the LIVE stream! 🚀',
+            'is_gift': False,
+        })
+        events.append({
+            'id': next_event_id,
+            'type': 'share',
+            'user': user_name,
+        })
+        session.comments_json = json.dumps(comments[-60:])
+        session.events_json = json.dumps(events[-50:])
+        session.save(update_fields=['shares_count', 'comments_json', 'events_json'])
     elif action == 'gift':
         gift_name = (request.data.get('gift_name') or 'Wrench').strip()
         gift_emoji = (request.data.get('gift_emoji') or '🔧').strip()
         coins = max(1, int(request.data.get('coins') or 10))
+        tier = (request.data.get('tier') or ('mega' if coins >= 10000 else ('epic' if coins >= 1000 else 'standard'))).strip()
         session.gift_coins += coins
         comments.append({
             'user': user_name,
             'text': f'sent {gift_emoji} {gift_name} ({coins} coins)!',
             'is_gift': True,
         })
+        events.append({
+            'id': next_event_id,
+            'type': 'gift',
+            'user': user_name,
+            'gift_name': gift_name,
+            'gift_emoji': gift_emoji,
+            'coins': coins,
+            'tier': tier,
+        })
         session.comments_json = json.dumps(comments[-60:])
-        session.save(update_fields=['gift_coins', 'comments_json'])
+        session.events_json = json.dumps(events[-50:])
+        session.save(update_fields=['gift_coins', 'comments_json', 'events_json'])
     elif text:
         comments.append({'user': user_name, 'text': text[:300], 'is_gift': False})
         session.comments_json = json.dumps(comments[-60:])
@@ -1995,7 +2049,103 @@ def live_stream_end_view(request, stream_id):
     session.is_active = False
     session.ended_at = timezone.now()
     session.save(update_fields=['is_active', 'ended_at'])
+    LiveViewerPeer.objects.filter(stream=session, is_active=True).update(is_active=False)
     return Response({'success': True})
+
+
+# ---- 1-TO-MANY WEBRTC LIVE VIDEO BROADCAST SIGNALING ----
+
+def _serialize_live_peer(peer):
+    def _loads(raw, default):
+        try:
+            return json.loads(raw) if raw else default
+        except Exception:
+            return default
+    return {
+        'viewer_id': peer.viewer_id,
+        'viewer_email': peer.viewer_email,
+        'viewer_name': peer.viewer_name,
+        'offer': _loads(peer.offer_sdp, None),
+        'answer': _loads(peer.answer_sdp, None),
+        'viewer_candidates': _loads(peer.viewer_candidates, []),
+        'host_candidates': _loads(peer.host_candidates, []),
+        'is_active': peer.is_active,
+    }
+
+
+@api_view(['POST'])
+def live_webrtc_offer_view(request, stream_id):
+    session = LiveStreamSession.objects.filter(id=stream_id, is_active=True).first()
+    if not session:
+        return Response({'success': False, 'error': 'Live stream not active.'}, status=status.HTTP_404_NOT_FOUND)
+    viewer_id = (request.data.get('viewer_id') or '').strip()
+    offer = request.data.get('offer')
+    if not viewer_id or not offer:
+        return Response({'success': False, 'error': 'viewer_id and offer are required.'}, status=status.HTTP_400_BAD_REQUEST)
+    peer, _ = LiveViewerPeer.objects.update_or_create(
+        stream=session,
+        viewer_id=viewer_id,
+        defaults={
+            'viewer_email': (request.data.get('viewer_email') or '').strip().lower(),
+            'viewer_name': (request.data.get('viewer_name') or 'Viewer').strip(),
+            'offer_sdp': json.dumps(offer),
+            'answer_sdp': '',
+            'viewer_candidates': '[]',
+            'host_candidates': '[]',
+            'is_active': True,
+        },
+    )
+    return Response({'success': True, 'peer': _serialize_live_peer(peer)})
+
+
+@api_view(['GET'])
+def live_webrtc_peers_view(request, stream_id):
+    session = LiveStreamSession.objects.filter(id=stream_id).first()
+    if not session:
+        return Response({'success': False, 'peers': []}, status=status.HTTP_404_NOT_FOUND)
+    peers = LiveViewerPeer.objects.filter(stream=session, is_active=True).order_by('created_at')
+    return Response({'success': True, 'peers': [_serialize_live_peer(p) for p in peers]})
+
+
+@api_view(['POST'])
+def live_webrtc_answer_view(request, stream_id):
+    viewer_id = (request.data.get('viewer_id') or '').strip()
+    answer = request.data.get('answer')
+    peer = LiveViewerPeer.objects.filter(stream_id=stream_id, viewer_id=viewer_id).first()
+    if not peer or not answer:
+        return Response({'success': False, 'error': 'Peer or answer missing.'}, status=status.HTTP_404_NOT_FOUND)
+    peer.answer_sdp = json.dumps(answer)
+    peer.save(update_fields=['answer_sdp', 'updated_at'])
+    return Response({'success': True, 'peer': _serialize_live_peer(peer)})
+
+
+@api_view(['POST'])
+def live_webrtc_ice_view(request, stream_id):
+    viewer_id = (request.data.get('viewer_id') or '').strip()
+    role = (request.data.get('role') or 'viewer').strip().lower()
+    candidate = request.data.get('candidate')
+    peer = LiveViewerPeer.objects.filter(stream_id=stream_id, viewer_id=viewer_id).first()
+    if not peer or not candidate:
+        return Response({'success': False, 'error': 'Peer or candidate missing.'}, status=status.HTTP_404_NOT_FOUND)
+    field = 'host_candidates' if role == 'host' else 'viewer_candidates'
+    try:
+        arr = json.loads(getattr(peer, field) or '[]')
+        if not isinstance(arr, list):
+            arr = []
+    except Exception:
+        arr = []
+    arr.append(candidate)
+    setattr(peer, field, json.dumps(arr[-60:]))
+    peer.save(update_fields=[field, 'updated_at'])
+    return Response({'success': True})
+
+
+@api_view(['GET'])
+def live_webrtc_peer_detail_view(request, stream_id, viewer_id):
+    peer = LiveViewerPeer.objects.filter(stream_id=stream_id, viewer_id=viewer_id).first()
+    if not peer:
+        return Response({'success': False, 'error': 'Peer not found.'}, status=status.HTTP_404_NOT_FOUND)
+    return Response({'success': True, 'peer': _serialize_live_peer(peer)})
 
 
 # ---- LOCALFIX AI ASSISTANT (CLIENT & ARTISAN EXPERT CONCIERGE) ----

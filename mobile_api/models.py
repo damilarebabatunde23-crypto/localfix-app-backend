@@ -324,8 +324,10 @@ class LiveStreamSession(models.Model):
     is_active = models.BooleanField(default=True, db_index=True)
     viewer_count = models.PositiveIntegerField(default=1)
     likes_count = models.PositiveIntegerField(default=0)
+    shares_count = models.PositiveIntegerField(default=0)
     gift_coins = models.PositiveIntegerField(default=0)
     comments_json = models.TextField(blank=True, default='[]')
+    events_json = models.TextField(blank=True, default='[]')
     started_at = models.DateTimeField(auto_now_add=True)
     last_heartbeat_at = models.DateTimeField(auto_now_add=True)
     ended_at = models.DateTimeField(null=True, blank=True)
@@ -335,3 +337,21 @@ class LiveStreamSession(models.Model):
 
     def __str__(self):
         return f'LIVE: {self.host_name} - {self.title} (active={self.is_active})'
+
+
+class LiveViewerPeer(models.Model):
+    stream = models.ForeignKey(LiveStreamSession, related_name='webrtc_peers', on_delete=models.CASCADE)
+    viewer_id = models.CharField(max_length=80, db_index=True)
+    viewer_email = models.EmailField(blank=True, default='')
+    viewer_name = models.CharField(max_length=120, default='Viewer')
+    offer_sdp = models.TextField(blank=True, default='')
+    answer_sdp = models.TextField(blank=True, default='')
+    viewer_candidates = models.TextField(blank=True, default='[]')
+    host_candidates = models.TextField(blank=True, default='[]')
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ('stream', 'viewer_id')
+        ordering = ['created_at']
