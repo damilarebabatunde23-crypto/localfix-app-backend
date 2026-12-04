@@ -39,6 +39,7 @@ from .models import (
     Notification,
     LiveStreamSession,
     LiveViewerPeer,
+    MarketplaceListing,
 )
 from .serializers import (
     UserProfileSerializer,
@@ -2343,6 +2344,180 @@ def live_guest_respond_view(request, stream_id):
         'battle_host_points', 'battle_guest_points', 'battle_ends_at', 'comments_json',
     ])
     return Response({'success': True, 'stream': _serialize_live_stream(session)})
+
+
+# ---- REAL MARKETPLACE (BUY, SELL & RENT + VERIFIED SELLER PRIORITY) ----
+
+def _serialize_marketplace_listing(listing, profiles_by_email, now):
+    em = (listing.seller_email or '').strip().lower()
+    prof = profiles_by_email.get(em)
+    is_company = bool(prof and (prof.is_company_verified or em.endswith('@localfix.com')))
+    is_paid = bool(prof and prof.verified_until and prof.verified_until > now)
+    is_verified = is_company or is_paid
+    is_online_now = False
+    last_seen_iso = None
+    if prof:
+        last_seen_iso = prof.last_seen_at.isoformat() if prof.last_seen_at else (
+            prof.updated_at.isoformat() if prof.updated_at else None
+        )
+        if prof.is_online and prof.last_seen_at:
+            is_online_now = (now - prof.last_seen_at) <= timedelta(seconds=120)
+    return {
+        'id': listing.id,
+        'seller_email': listing.seller_email,
+        'seller_name': (prof.name if prof and prof.name else listing.seller_name),
+        'seller_avatar': (prof.avatar_url if prof and prof.avatar_url else listing.seller_avatar),
+        'seller_role': (prof.role if prof else listing.seller_role),
+        'seller_trade': (prof.trade if prof and prof.trade else listing.seller_role),
+        'seller_is_verified': is_verified,
+        'seller_is_company': is_company,
+        'seller_is_online': is_online_now,
+        'seller_last_seen_at': last_seen_iso,
+        'listing_type': listing.listing_type,
+        'title': listing.title,
+        'description': listing.description,
+        'category': listing.category,
+        'condition': listing.condition,
+        'price_usd': float(listing.price_usd),
+        'rent_unit': listing.rent_unit or 'day',
+        'deposit_usd': float(listing.deposit_usd),
+        'location': listing.location or (prof.city if prof and prof.city else 'Global'),
+        'image_url': listing.image_url,
+        'is_available': listing.is_available,
+        'created_at': listing.created_at.isoformat(),
+    }
+
+
+@api_view(['GET', 'POST'])
+@parser_classes([JSONParser, MultiPartParser, FormParser])
+def marketplace_view(request):
+    now = timezone.now()
+    if request.method == 'GET':
+        listing_type = (request.query_params.get('listing_type') or '').strip().lower()
+        category = (request.query_params.get('category') or '').strip()
+        qs = MarketplaceListing.objects.filter(is_available=True).order_by('-created_at')
+        if listing_type in ('sale', 'rent'):
+            qs = qs.filter(listing_type=listing_type)
+        if category and category.lower() != 'all':
+            qs = qs.filter(category__iexact=category)
+
+        profiles_by_email = {p.email.lower(): p for p in UserProfile.objects.all()}
+        items = [_serialize_marketplace_listing(l, profiles_by_email, now) for l in qs]
+        # Option A + C Priority: Verified Sellers appear first, then newest!
+        items.sort(key=lambda x: (1 if x['seller_is_verified'] else 0, x['created_at']), reverse=True)
+        return Response({'success': True, 'count': len(items), 'listings': items})
+
+    seller_email = (request.data.get('seller_email') or request.headers.get('X-User-Email') or '').strip().lower()
+    title = (request.data.get('title') or '').strip()
+    if not seller_email or not title:
+        return Response(
+            {'success': False, 'error': 'seller_email and title are required.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    prof = UserProfile.objects.filter(email__iexact=seller_email).first()
+    is_verified = bool(
+        prof and (
+            prof.is_company_verified
+            or seller_email.endswith('@localfix.com')
+            or (prof.verified_until and prof.verified_until > now)
+        )
+    )
+    # Option A + C limit: Unverified accounts can post up to 2 active listings; Verified accounts get unlimited!
+    if not is_verified:
+        active_count = MarketplaceListing.objects.filter(seller_email__iexact=seller_email, is_available=True).count()
+        if active_count >= 2:
+            return Response(
+                {
+                    'success': False,
+                    'error': 'Unverified profiles can post up to 2 active Marketplace listings. Verify your profile for unlimited listings & top Verified Seller placement!',
+                    'requires_verification': True,
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+    listing_type = (request.data.get('listing_type') or 'sale').strip().lower()
+    if listing_type not in ('sale', 'rent'):
+        listing_type = 'sale'
+    rent_unit = (request.data.get('rent_unit') or 'day').strip().lower()
+    if rent_unit not in ('hour', 'day', 'week'):
+        rent_unit = 'day'
+
+    try:
+        price_usd = max(0.0, float(request.data.get('price_usd') or 0))
+    except (TypeError, ValueError):
+        price_usd = 0.0
+    try:
+        deposit_usd = max(0.0, float(request.data.get('deposit_usd') or 0))
+    except (TypeError, ValueError):
+        deposit_usd = 0.0
+
+    listing = MarketplaceListing.objects.create(
+        seller_email=seller_email,
+        seller_name=(request.data.get('seller_name') or (prof.name if prof else seller_email.split('@')[0])).strip(),
+        seller_avatar=(request.data.get('seller_avatar') or (prof.avatar_url if prof else '')).strip(),
+        seller_role=(request.data.get('seller_role') or (prof.role if prof else 'Member')).strip(),
+        listing_type=listing_type,
+        title=title[:160],
+        description=(request.data.get('description') or '').strip()[:1000],
+        category=(request.data.get('category') or 'Power Tools').strip()[:60],
+        condition=(request.data.get('condition') or 'Good').strip()[:40],
+        price_usd=price_usd,
+        rent_unit=rent_unit,
+        deposit_usd=deposit_usd if listing_type == 'rent' else 0.0,
+        location=(request.data.get('location') or (prof.city if prof and prof.city else 'Global')).strip()[:160],
+        image_url=(request.data.get('image_url') or '').strip(),
+        is_available=True,
+    )
+    profiles_by_email = {seller_email: prof} if prof else {}
+    return Response(
+        {'success': True, 'listing': _serialize_marketplace_listing(listing, profiles_by_email, now)},
+        status=status.HTTP_201_CREATED,
+    )
+
+
+@api_view(['DELETE'])
+def marketplace_delete_view(request, listing_id):
+    email = (request.query_params.get('email') or request.headers.get('X-User-Email') or '').strip().lower()
+    listing = MarketplaceListing.objects.filter(id=listing_id).first()
+    if not listing:
+        return Response({'success': True})
+    if email and listing.seller_email.lower() != email:
+        return Response({'success': False, 'error': 'Only the seller can delete this listing.'}, status=status.HTTP_403_FORBIDDEN)
+    listing.delete()
+    return Response({'success': True})
+
+
+@api_view(['POST'])
+def marketplace_rent_request_view(request, listing_id):
+    listing = MarketplaceListing.objects.filter(id=listing_id, is_available=True).first()
+    if not listing:
+        return Response({'success': False, 'error': 'Listing not found or unavailable.'}, status=status.HTTP_404_NOT_FOUND)
+    renter_email = (request.data.get('renter_email') or '').strip().lower()
+    renter_name = (request.data.get('renter_name') or renter_email.split('@')[0] or 'Renter').strip()
+    try:
+        duration_count = max(1, int(request.data.get('duration_count') or 1))
+    except (TypeError, ValueError):
+        duration_count = 1
+    unit = listing.rent_unit or 'day'
+    total_rent = float(listing.price_usd) * duration_count
+    deposit = float(listing.deposit_usd)
+
+    _push_notification(
+        recipient_email=listing.seller_email,
+        actor_email=renter_email,
+        actor_name=renter_name,
+        notif_type='marketplace',
+        title=f'Rental Request: {listing.title}',
+        body=f'{renter_name} wants to rent for {duration_count} {unit}(s) (${total_rent:.2f} + ${deposit:.2f} Escrow deposit).',
+        ref_id=str(listing.id),
+    )
+    return Response({
+        'success': True,
+        'total_rent_usd': total_rent,
+        'deposit_usd': deposit,
+        'message': f'Rental request sent to {listing.seller_name}!',
+    })
 
 
 # ---- LOCALFIX AI ASSISTANT (CLIENT & ARTISAN EXPERT CONCIERGE) ----

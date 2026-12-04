@@ -363,3 +363,33 @@ class LiveViewerPeer(models.Model):
     class Meta:
         unique_together = ('stream', 'viewer_id')
         ordering = ['created_at']
+
+
+class MarketplaceListing(models.Model):
+    LISTING_TYPE_CHOICES = [
+        ('sale', 'For Sale'),
+        ('rent', 'For Rent'),
+    ]
+
+    seller_email = models.EmailField(db_index=True)
+    seller_name = models.CharField(max_length=120)
+    seller_avatar = models.TextField(blank=True, default='')
+    seller_role = models.CharField(max_length=40, default='Member')
+    listing_type = models.CharField(max_length=20, choices=LISTING_TYPE_CHOICES, default='sale', db_index=True)
+    title = models.CharField(max_length=160)
+    description = models.TextField(blank=True, default='')
+    category = models.CharField(max_length=60, default='Power Tools')
+    condition = models.CharField(max_length=40, default='Good')
+    price_usd = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    rent_unit = models.CharField(max_length=20, blank=True, default='day')  # hour, day, week
+    deposit_usd = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    location = models.CharField(max_length=160, blank=True, default='Global')
+    image_url = models.TextField(blank=True, default='')
+    is_available = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'[{self.listing_type.upper()}] {self.title} by {self.seller_name}'

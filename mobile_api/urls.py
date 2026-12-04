@@ -57,6 +57,9 @@ urlpatterns = [
     path('live/<int:stream_id>/webrtc/peer/<str:viewer_id>/', views.live_webrtc_peer_detail_view, name='mobile-live-webrtc-peer-detail'),
     path('live/<int:stream_id>/guest/request/', views.live_guest_request_view, name='mobile-live-guest-request'),
     path('live/<int:stream_id>/guest/respond/', views.live_guest_respond_view, name='mobile-live-guest-respond'),
+    path('marketplace/', views.marketplace_view, name='mobile-marketplace'),
+    path('marketplace/<int:listing_id>/', views.marketplace_delete_view, name='mobile-marketplace-delete'),
+    path('marketplace/<int:listing_id>/rent/', views.marketplace_rent_request_view, name='mobile-marketplace-rent'),
     path('artisans/nearby/', views.nearby_artisans_view, name='mobile-nearby-artisans'),
     path('escrow/', views.escrow_summary_view, name='mobile-escrow'),
 ]
