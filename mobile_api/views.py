@@ -1,4 +1,5 @@
 from datetime import timedelta
+from decimal import Decimal
 import base64
 import json
 import mimetypes
@@ -40,6 +41,7 @@ from .models import (
     LiveStreamSession,
     LiveViewerPeer,
     MarketplaceListing,
+    WithdrawalRequest,
 )
 from .serializers import (
     UserProfileSerializer,
@@ -130,85 +132,33 @@ def location_from_ip(request):
 
 @api_view(['POST'])
 def auth_register(request):
-    name = (request.data.get('name') or '').strip()
-    email = (request.data.get('email') or '').strip().lower()
-    password = request.data.get('password') or ''
-    role = (request.data.get('role') or 'Customer').strip()
-    city = (request.data.get('city') or '').strip()
-    country_code = (request.data.get('country_code') or 'US').strip().upper()
-
-    if not name:
-        return Response({'success': False, 'error': 'Full name is required.'}, status=status.HTTP_400_BAD_REQUEST)
-    if not email or '@' not in email:
-        return Response({'success': False, 'error': 'Please enter a valid email address.'}, status=status.HTTP_400_BAD_REQUEST)
-    if len(password) < 6:
-        return Response({'success': False, 'error': 'Password must be at least 6 characters.'}, status=status.HTTP_400_BAD_REQUEST)
-    if UserProfile.objects.filter(email=email).exists():
-        return Response(
-            {'success': False, 'error': 'An account with this email already exists. Please log in.'},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    handle = '@' + email.split('@')[0].replace('.', '_')
-    profile = UserProfile.objects.create(
-        name=name,
-        handle=handle,
-        email=email,
-        password_hash=make_password(password),
-        auth_provider='email',
-        role=role if role in ('Customer', 'Artisan') else 'Customer',
-        city=city,
-        country_code=country_code,
-    )
-    token = f'lf_{secrets.token_urlsafe(32)}'
     return Response(
-        {'success': True, 'token': token, 'user': UserProfileSerializer(profile).data},
-        status=status.HTTP_201_CREATED,
+        {
+            'success': False,
+            'google_only': True,
+            'error': 'Sign up is Google-only on LocalFix. Please tap Continue with Google.',
+        },
+        status=status.HTTP_403_FORBIDDEN,
     )
 
 
 @api_view(['POST'])
 def auth_login(request):
-    email = (request.data.get('email') or '').strip().lower()
-    password = request.data.get('password') or ''
-
-    if not email or not password:
-        return Response(
-            {'success': False, 'error': 'Email and password are required.'},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    profile = UserProfile.objects.filter(email=email).first()
-    if not profile:
-        return Response(
-            {'success': False, 'error': 'No account found with this email. Please create an account first.'},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    if profile.auth_provider == 'google' and not profile.password_hash:
-        return Response(
-            {'success': False, 'error': 'This account uses Google Sign-In. Please tap Continue with Google.'},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    if not check_password(password, profile.password_hash):
-        return Response(
-            {'success': False, 'error': 'Incorrect password. Please try again.'},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    profile.is_online = True
-    profile.last_seen_at = timezone.now()
-    profile.save(update_fields=['is_online', 'last_seen_at'])
-
-    token = f'lf_{secrets.token_urlsafe(32)}'
-    return Response({'success': True, 'token': token, 'user': UserProfileSerializer(profile).data})
+    return Response(
+        {
+            'success': False,
+            'google_only': True,
+            'error': 'Login is Google-only on LocalFix. Please tap Continue with Google.',
+        },
+        status=status.HTTP_403_FORBIDDEN,
+    )
 
 
 @api_view(['POST'])
 def auth_google(request):
     id_token = (request.data.get('id_token') or '').strip()
     role = (request.data.get('role') or 'Customer').strip()
+    profession = (request.data.get('profession') or request.data.get('trade') or '').strip()
     city = (request.data.get('city') or '').strip()
     country_code = (request.data.get('country_code') or 'US').strip().upper()
 
@@ -233,6 +183,27 @@ def auth_google(request):
     if not email:
         return Response({'success': False, 'error': 'Google account has no email.'}, status=status.HTTP_400_BAD_REQUEST)
 
+    # Validate profession if provided (reject bad / illegal / NSFW professions like assassin, porn star, sex escort)
+    if profession:
+        prof_ok, prof_err, is_bad_prof = _validate_profession_input(profession)
+        if not prof_ok:
+            existing_prof = UserProfile.objects.filter(email__iexact=email).first()
+            if is_bad_prof and existing_prof:
+                return _apply_moderation_strike(
+                    existing_prof,
+                    content_type='profession',
+                    caption=profession,
+                    reason=prof_err,
+                )
+            return Response(
+                {
+                    'success': False,
+                    'moderation_action': 'warning' if is_bad_prof else 'invalid_profession',
+                    'error': prof_err,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
     name = info.get('name') or email.split('@')[0]
     google_sub = info.get('sub') or ''
     picture = info.get('picture') or ''
@@ -247,6 +218,7 @@ def auth_google(request):
             'auth_provider': 'google',
             'avatar_url': picture,
             'role': role if role in ('Customer', 'Artisan') else 'Customer',
+            'trade': profession or 'Verified Member',
             'city': city,
             'country_code': country_code,
             'is_company_verified': email.endswith('@localfix.com'),
@@ -257,6 +229,9 @@ def auth_google(request):
         if role in ('Customer', 'Artisan') and profile.role != role:
             profile.role = role
             changed.append('role')
+        if profession and profile.trade != profession:
+            profile.trade = profession
+            changed.append('trade')
         if not profile.google_id and google_sub:
             profile.google_id = google_sub
             changed.append('google_id')
@@ -525,6 +500,13 @@ def users_list_view(request):
     for u in qs:
         item = UserProfileSerializer(u).data
         em = u.email.lower()
+        # Privacy protection: NEVER expose exact street address in public user listings
+        item['exact_address'] = ''
+        if item.get('latitude') is not None and item.get('longitude') is not None:
+            # Round to ~1km general area precision so exact home address is never exposed
+            item['latitude'] = round(float(item['latitude']), 2)
+            item['longitude'] = round(float(item['longitude']), 2)
+        item['gps_accuracy'] = None
         item['is_following'] = em in following_set
         item['follows_me'] = em in followers_of_viewer_set
         item['in_my_team'] = em in team_set
@@ -553,6 +535,24 @@ def profile_view(request):
     payload = dict(request.data)
     for locked_field in ('city', 'exact_address', 'latitude', 'longitude', 'gps_accuracy', 'location_updated_at'):
         payload.pop(locked_field, None)
+
+    # Support either "profession" or "trade" and validate for EVERY user (Customer or Artisan)
+    incoming_prof = (payload.get('profession') or payload.get('trade') or '').strip()
+    if 'profession' in payload:
+        payload.pop('profession', None)
+        if incoming_prof:
+            payload['trade'] = incoming_prof
+    if incoming_prof:
+        prof_ok, prof_err, is_bad_prof = _validate_profession_input(incoming_prof)
+        if not prof_ok:
+            if is_bad_prof:
+                return _apply_moderation_strike(
+                    profile,
+                    content_type='profession',
+                    caption=incoming_prof,
+                    reason=prof_err,
+                )
+            return Response({'success': False, 'error': prof_err}, status=status.HTTP_400_BAD_REQUEST)
 
     serializer = UserProfileSerializer(profile, data=payload, partial=True)
     if serializer.is_valid():
@@ -617,7 +617,7 @@ def update_gps_location_view(request):
 
 @api_view(['GET'])
 def location_history_view(request):
-    """Returns stored GPS check-in history for a specific employee email (for employer audit)."""
+    """Returns area-only GPS check-in history (exact street address is hidden for user privacy)."""
     email = (request.query_params.get('email') or '').strip().lower()
     qs = LocationLog.objects.all()
     if email:
@@ -626,12 +626,11 @@ def location_history_view(request):
         {
             'id': log.id,
             'email': log.email,
-            'latitude': log.latitude,
-            'longitude': log.longitude,
-            'exact_address': log.exact_address,
+            'latitude': round(float(log.latitude), 2) if log.latitude is not None else None,
+            'longitude': round(float(log.longitude), 2) if log.longitude is not None else None,
+            'area': log.city or 'Global',
             'city': log.city,
             'country_code': log.country_code,
-            'accuracy': log.accuracy,
             'recorded_at': log.recorded_at.isoformat(),
         }
         for log in qs[:50]
@@ -668,20 +667,57 @@ def media_upload_view(request):
     return Response({'success': True, 'url': abs_url, 'filename': safe_name}, status=status.HTTP_201_CREATED)
 
 
-# ---- STRICT FIXES-ONLY CONTENT MODERATION (WARNING -> 7-DAY LOCK -> 30-DAY LOCK) ----
+# ---- STRICT CONTENT, PROFESSION & NSFW MODERATION (3 WARNINGS -> 7-DAY BLOCK -> 1 MONTH+ BLOCK) ----
+
+BAD_PROFESSION_AND_NSFW_TERMS = {
+    # Violent / Illegal professions & crimes
+    'assassin', 'assasin', 'assassins', 'hitman', 'hit man', 'contract killer', 'killer',
+    'murder', 'murderer', 'mercenary', 'terrorist', 'bomber', 'bomb', 'kidnap', 'kidnapper',
+    'thief', 'robber', 'robbery', 'burglar', 'steal', 'stealing', 'gangster', 'cultist',
+    'arms dealer', 'gun dealer', 'weapon dealer', 'smuggler', 'trafficker', 'human trafficking',
+    'extortion', 'blackmail', 'arson', 'arsonist',
+    # Drugs
+    'drug dealer', 'weed dealer', 'crack dealer', 'cocaine', 'heroin', 'meth', 'methamphetamine',
+    'narcotics', 'cartel', 'trafficking',
+    # Adult / Sex / Escort / Porn professions
+    'porn', 'porn star', 'pornstar', 'porno', 'pornography', 'sex escort', 'sex excort',
+    'escort', 'excort', 'sex worker', 'sexworker', 'prostitute', 'prostitution', 'hooker',
+    'stripper', 'camgirl', 'camboy', 'onlyfans', 'only fans', 'call girl', 'call boy',
+    'pimp', 'brothel', 'sugar daddy', 'sugar mummy', 'gigolo', 'adult actor', 'adult actress',
+    'adult entertainer', 'adult model', 'erotic', 'dominatrix', 'nude model', 'naked model',
+    'sex tape', 'sextape', 'sex video', 'pornhub', 'xvideos', 'xnxx', 'brazzers', 'chaturbate',
+    # Nude / Naked / Explicit NSFW terms
+    'nude', 'nudes', 'naked', 'nudity', 'topless', 'bottomless', 'nsfw', 'xxx', 'explicit',
+    'send nudes', 'nude pic', 'naked pic', 'nude photo', 'naked photo', 'nude video', 'naked video',
+    'boobs', 'tits', 'nipple', 'nipples', 'penis', 'vagina', 'dick', 'pussy', 'cock',
+    'blowjob', 'handjob', 'orgy', 'threesome', 'masturbate', 'hentai', 'hookup', 'hook up',
+    # Scams & Fraud
+    'scam', 'scammer', 'fraud', 'fraudster', 'yahoo boy', 'yahooboy', '419', 'ponzi',
+    'carding', 'phishing', 'money laundering', 'launderer', 'hacker', 'hacking',
+    'counterfeit', 'forger', 'forgery', 'pyramid scheme', 'bitcoin doubler', 'investment doubler',
+    # Profanity / severe abuse
+    'fuck', 'fucking', 'fucker', 'motherfucker', 'bitch', 'whore', 'slut', 'cunt',
+}
+
+INVALID_PROFESSION_PLACEHOLDERS = {
+    'none', 'nothing', 'n/a', 'na', 'nil', 'null', 'undefined', 'test', 'testing',
+    'asdf', 'qwerty', 'abc', 'abcd', 'xyz', '123', '1234', '12345', 'idk',
+    'stuff', 'things', 'anything', 'everything', 'hello', 'hi', 'hey', 'lol', 'lmao',
+}
 
 NON_FIX_BLOCKED_TERMS = {
     'dance', 'dancing', 'twerk', 'twerking', 'party', 'clubbing', 'selfie', 'meme', 'memes',
     'comedy', 'prank', 'skit', 'music video', 'song', 'rap', 'betting', 'gambling', 'casino',
-    'bitcoin', 'crypto', 'forex', 'giveaway', 'hookup', 'dating', 'nude', 'naked', 'porn',
-    'sexy', 'bikini', 'fashion', 'makeup', 'outfit', 'ootd', 'recipe', 'cooking', 'mukbang',
-    'football match', 'soccer highlights', 'movie trailer', 'netflix', 'gaming', 'fortnite',
-    'pubg', 'tiktok trend', 'challenge', 'politics', 'election', 'gossip', 'celebrity',
+    'bitcoin', 'crypto', 'forex', 'giveaway', 'dating', 'sexy', 'bikini', 'ootd',
+    'mukbang', 'football match', 'soccer highlights', 'movie trailer', 'netflix', 'gaming',
+    'fortnite', 'pubg', 'tiktok trend', 'dance challenge', 'politics', 'election', 'gossip',
+    'celebrity drama', 'follow for follow', 'f4f', 'sub4sub', 'single and searching',
+    'looking for love', 'fixed match', 'sure odds', 'free money', 'airdrop', 'shitpost',
 }
 
 FIX_RELEVANT_TERMS = {
     'fix', 'fixed', 'fixing', 'repair', 'repaired', 'repairing', 'install', 'installed',
-    'installation', 'maintenance', 'service', 'servicing', 'troubleshoot', 'diagnose',
+    'installation', 'maintenance', 'maintain', 'service', 'servicing', 'troubleshoot', 'diagnose',
     'diagnostic', 'replace', 'replacement', 'upgrade', 'mount', 'mounted', 'wire', 'wiring',
     'electrical', 'electrician', 'solar', 'inverter', 'battery', 'panel', 'breaker', 'socket',
     'switch', 'voltage', 'light', 'lighting', 'plumbing', 'plumber', 'pipe', 'leak', 'leaking',
@@ -690,23 +726,202 @@ FIX_RELEVANT_TERMS = {
     'generator', 'gen', 'mechanic', 'auto', 'car', 'engine', 'brake', 'brakes', 'tire', 'tyre',
     'oil change', 'transmission', 'carpenter', 'carpentry', 'wood', 'door', 'cabinet', 'furniture',
     'roof', 'roofing', 'ceiling', 'tile', 'tiling', 'paint', 'painting', 'plaster', 'wall',
-    'weld', 'welding', 'gate', 'fence', 'lock', 'locksmith', 'window', 'glass', 'phone repair',
+    'weld', 'welder', 'welding', 'gate', 'fence', 'lock', 'locksmith', 'window', 'glass', 'phone repair',
     'screen', 'laptop', 'computer', 'tv', 'television', 'appliance', 'washer', 'washing machine',
     'microwave', 'oven', 'cctv', 'camera install', 'smart home', 'router', 'wifi', 'network',
     'renovation', 'remodel', 'construction', 'masonry', 'concrete', 'tool', 'tools', 'artisan',
     'technician', 'handyman', 'work', 'job', 'project', 'quote', 'inspection', 'before and after',
     'broken', 'fault', 'faulty', 'damaged', 'crack', 'cracked', 'clogged', 'blocked', 'cleaning',
+    'build', 'building', 'built', 'restore', 'restoration', 'fabricate', 'tailor', 'sewing',
+    'cobbler', 'shoe', 'upholstery', 'borehole', 'fumigation', 'pest', 'garden', 'landscaping',
+    'barber', 'salon', 'laundry', 'watchmaker', 'elevator', 'lift', 'drone', 'printer',
 }
 
 
-def _moderate_fixes_only_content(user_email, text, content_type, category=''):
+def _match_terms(text, terms):
+    lower = (text or '').lower()
+    if not lower:
+        return None
+    for term in terms:
+        pattern = r'(?<![a-z0-9])' + re.escape(term) + r'(?![a-z0-9])'
+        if re.search(pattern, lower):
+            return term
+    return None
+
+
+def _validate_profession_input(profession):
     """
-    Enforces LocalFix Fixes-Only Policy:
-    - If account is already locked -> 403 block.
-    - If content is NOT about fixes/repairs/trades:
-      * 1st offense: WARNING before locking (content NOT published).
-      * 2nd offense: Account LOCKED for 7 DAYS (content NOT published).
-      * 3rd+ offense: Account LOCKED for 30 DAYS / 1 MONTH (content NOT published).
+    Validates any custom user-entered profession (supports good professions we don't know!).
+    Returns (is_valid, error_message, is_bad_or_prohibited).
+    """
+    cleaned = (profession or '').strip()
+    if len(cleaned) < 2:
+        return False, 'Please enter your profession before continuing (e.g. Plumber, Solar Tech, Tailor, Watchmaker).', False
+    if len(cleaned) > 100:
+        return False, 'Profession name is too long (maximum 100 characters).', False
+    letters = re.findall(r'[a-zA-Z]', cleaned)
+    if len(letters) < 2:
+        return False, 'Please enter a real profession name using letters.', False
+    if re.search(r'(.)\1{3,}', cleaned.lower()):
+        return False, 'Please enter a real profession instead of repeated characters.', False
+    if cleaned.lower() in INVALID_PROFESSION_PLACEHOLDERS:
+        return False, f'"{cleaned}" is not a valid profession. Please enter your real profession or craft.', False
+
+    bad_match = _match_terms(cleaned, BAD_PROFESSION_AND_NSFW_TERMS)
+    if bad_match:
+        return (
+            False,
+            f'Prohibited profession detected ("{cleaned}"). Illegal, violent, adult, or harmful professions '
+            f'(such as assassin, porn star, or sex escort) are strictly banned on LocalFix.',
+            True,
+        )
+    return True, '', False
+
+
+def _is_content_safe_for_public_feed(text='', profession='', media_urls=None):
+    """
+    Safety filter for Home & Watch pages so bad posts, non-fix posts, bad professions,
+    and nude/naked posts NEVER appear on the Watch or Home page.
+    """
+    media_str = ' '.join([str(u or '') for u in (media_urls or [])])
+    combined_all = f'{text or ""} {profession or ""} {media_str}'.strip()
+
+    if _match_terms(combined_all, BAD_PROFESSION_AND_NSFW_TERMS):
+        return False
+    if profession and profession.strip().lower() not in ('verified member', 'verified pro', 'member', 'customer', 'artisan'):
+        prof_ok, _, is_bad = _validate_profession_input(profession)
+        if is_bad:
+            return False
+    if _match_terms(text, NON_FIX_BLOCKED_TERMS):
+        return False
+    return True
+
+
+def _apply_moderation_strike(profile, content_type, caption, reason):
+    """
+    Escalating moderation policy:
+    - 1st, 2nd, 3rd violation: Warning (content rejected, NOT published).
+    - 4th violation: Account blocked for 7 days.
+    - 5th+ violation: Account blocked for 1 month (30 days) and above (30, 60, 90, 120... days).
+    """
+    now = timezone.now()
+    if not profile:
+        return Response(
+            {
+                'success': False,
+                'moderation_action': 'warning',
+                'warning_count': 1,
+                'warnings_remaining': 2,
+                'error': f'WARNING (1 of 3): {reason} Your content was NOT published to Home or Watch.',
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    profile.warning_count += 1
+    strikes = profile.warning_count
+
+    if strikes <= 3:
+        action = f'warning_{strikes}'
+        profile.save(update_fields=['warning_count', 'updated_at'])
+        ContentModerationLog.objects.create(
+            user_email=profile.email,
+            content_type=content_type,
+            caption=(caption or '')[:300],
+            reason=reason,
+            action_taken='warning',
+        )
+        remaining = 3 - strikes
+        next_consequence = (
+            'Next violation (4th strike) will block your account for 7 days, and continuing will block it for 1 month and above.'
+            if remaining == 0
+            else f'You have {remaining} warning(s) left before a 7-day account block (and 1 month+ block if it continues).'
+        )
+        msg = (
+            f'WARNING ({strikes} of 3): {reason} '
+            f'Your post was blocked and will NOT appear on Home or Watch. {next_consequence}'
+        )
+        try:
+            _push_notification(
+                recipient_email=profile.email,
+                actor_email='moderation@localfix.com',
+                actor_name='LocalFix Safety',
+                notif_type='moderation',
+                title=f'Policy Warning {strikes} of 3',
+                body=msg,
+            )
+        except Exception:
+            pass
+        return Response(
+            {
+                'success': False,
+                'moderation_action': 'warning',
+                'warning_count': strikes,
+                'warnings_remaining': remaining,
+                'error': msg,
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if strikes == 4:
+        lock_days = 7
+        action = 'locked_7_days'
+        profile.lock_reason = f'4th policy violation (7-day account block): {reason[:160]}'
+        lock_label = '7 DAYS'
+    else:
+        # 5th offense = 30 days (1 month), 6th = 60 days (2 months), 7th = 90 days (3 months), etc.
+        months = strikes - 4
+        lock_days = 30 * months
+        action = 'locked_30_plus_days'
+        profile.lock_reason = f'Strike #{strikes} repeated violation ({lock_days}-day / {months}-month+ block): {reason[:140]}'
+        lock_label = f'{lock_days} DAYS ({months} MONTH{"S" if months > 1 else ""})'
+
+    profile.locked_until = now + timedelta(days=lock_days)
+    profile.save(update_fields=['warning_count', 'locked_until', 'lock_reason', 'updated_at'])
+    ContentModerationLog.objects.create(
+        user_email=profile.email,
+        content_type=content_type,
+        caption=(caption or '')[:300],
+        reason=reason,
+        action_taken=action,
+    )
+    unlock_str = profile.locked_until.strftime('%Y-%m-%d %H:%M UTC')
+    msg = (
+        f'ACCOUNT BLOCKED FOR {lock_label} (Strike #{strikes}): {reason} '
+        f'Your content was NOT shown on Home or Watch and your account is blocked until {unlock_str}.'
+    )
+    try:
+        _push_notification(
+            recipient_email=profile.email,
+            actor_email='moderation@localfix.com',
+            actor_name='LocalFix Safety',
+            notif_type='moderation',
+            title=f'Account Blocked for {lock_label}',
+            body=msg,
+        )
+    except Exception:
+        pass
+    return Response(
+        {
+            'success': False,
+            'moderation_action': action,
+            'warning_count': strikes,
+            'lock_days': lock_days,
+            'locked_until': profile.locked_until.isoformat(),
+            'error': msg,
+        },
+        status=status.HTTP_403_FORBIDDEN,
+    )
+
+
+def _moderate_fixes_only_content(user_email, text, content_type, category='', profession='', media_urls=None):
+    """
+    Enforces LocalFix Safety & Fixes-Only Policy:
+    - If account is already blocked -> 403 block.
+    - Rejects bad professions (assassin, porn star, sex escort, etc.), nude/naked/NSFW content,
+      bad posts, and non-fix posts.
+    - 1st, 2nd, 3rd offense: Warning (content NOT published to Home or Watch).
+    - 4th offense: Account BLOCKED for 7 DAYS.
+    - 5th+ offense: Account BLOCKED for 1 MONTH (30 days) and above.
     Returns None if allowed, or a DRF Response if blocked.
     """
     now = timezone.now()
@@ -714,31 +929,75 @@ def _moderate_fixes_only_content(user_email, text, content_type, category=''):
 
     if profile and profile.locked_until and profile.locked_until > now:
         unlock_str = profile.locked_until.strftime('%Y-%m-%d %H:%M UTC')
+        days_left = max(1, (profile.locked_until - now).days + (1 if (profile.locked_until - now).seconds > 0 else 0))
         return Response(
             {
                 'success': False,
                 'moderation_action': 'already_locked',
                 'locked_until': profile.locked_until.isoformat(),
-                'error': f'Your account is locked until {unlock_str} due to posting non-fix content ({profile.lock_reason}).',
+                'days_remaining': days_left,
+                'warning_count': profile.warning_count,
+                'error': f'Your account is blocked for {days_left} more day(s) until {unlock_str}. Reason: {profile.lock_reason}',
             },
             status=status.HTTP_403_FORBIDDEN,
         )
 
-    combined = f'{text or ""}'.lower().strip()
-    has_blocked = any(re.search(r'\b' + re.escape(term) + r'\b', combined) for term in NON_FIX_BLOCKED_TERMS)
-    has_fix_keyword = any(re.search(r'\b' + re.escape(term) + r'\b', combined) for term in FIX_RELEVANT_TERMS)
+    clean_prof = (profession or '').strip()
+    media_str = ' '.join([str(u or '') for u in (media_urls or [])])
+    combined_all = f'{text or ""} {category or ""} {clean_prof} {media_str}'.strip()
 
-    # Also ignore default auto-generated filler if user typed an off-topic caption
-    is_violation = has_blocked or (len(combined) > 0 and not has_fix_keyword)
+    # 1. Check bad / illegal / violent / adult / nude / naked terms first (ALWAYS a violation!)
+    bad_match = _match_terms(combined_all, BAD_PROFESSION_AND_NSFW_TERMS)
+    if bad_match:
+        return _apply_moderation_strike(
+            profile,
+            content_type=content_type,
+            caption=f'{clean_prof} | {text}',
+            reason='Bad, nude/naked, explicit, or prohibited profession/content detected. This is strictly not allowed on LocalFix.',
+        )
 
-    # Optional Gemini AI verification when GEMINI_API_KEY is configured on Render
+    # 2. Validate custom profession if supplied
+    if clean_prof:
+        prof_ok, prof_err, is_bad_prof = _validate_profession_input(clean_prof)
+        if not prof_ok:
+            if is_bad_prof:
+                return _apply_moderation_strike(
+                    profile,
+                    content_type=content_type,
+                    caption=clean_prof,
+                    reason=prof_err,
+                )
+            return Response(
+                {'success': False, 'moderation_action': 'invalid_profession', 'error': prof_err},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+    # 3. Check clearly off-topic / non-fix indicators (strictly check real caption text, NOT category!)
+    combined_text = f'{text or ""}'.lower().strip()
+    if len(combined_text) < 5:
+        return _apply_moderation_strike(
+            profile,
+            content_type=content_type,
+            caption=text,
+            reason='Please describe the real fix, repair, or service in your post. Empty or non-fix posts are not allowed.',
+        )
+
+    has_non_fix_blocked = _match_terms(combined_text, NON_FIX_BLOCKED_TERMS) is not None
+    # Strictly require real fix/repair/service/work keywords in the ACTUAL post text (not in category or profession alone!)
+    has_fix_keyword = _match_terms(combined_text, FIX_RELEVANT_TERMS) is not None
+
+    is_violation = has_non_fix_blocked or (not has_fix_keyword)
+
+    # 4. Optional Gemini AI verification when GEMINI_API_KEY is configured (never overrides a hard banned term)
     gemini_key = os.environ.get('GEMINI_API_KEY', '').strip()
-    if gemini_key and combined:
+    if gemini_key and combined_text and not has_non_fix_blocked:
         try:
             prompt = (
                 'You are LocalFix content moderator. LocalFix ONLY allows posts/videos/stories about real '
-                'repairs, fixes, maintenance, installations, construction, home/auto/tech trades, tools, or hiring/offering artisans. '
-                f'Caption: "{text}". Category: "{category}". '
+                'repairs, fixes, maintenance, installations, construction, trades, crafts, tools, or legitimate services. '
+                'REJECT any nude/naked/NSFW content, bad/illegal/adult professions (assassin, porn star, sex escort, etc.), '
+                'or non-fix off-topic posts (memes, dancing, selfies, gossip, dating, scams). '
+                f'Profession: "{clean_prof}". Caption: "{text}". Category: "{category}". '
                 'Reply strictly with JSON: {"allowed": true/false, "reason": "short reason"}.'
             )
             body = json.dumps({
@@ -765,76 +1024,11 @@ def _moderate_fixes_only_content(user_email, text, content_type, category=''):
     if not is_violation:
         return None
 
-    reason = (
-        'Off-topic / non-fix content detected. LocalFix only allows photos and videos about real repairs, fixes, installations, and technical trades.'
-    )
-
-    if not profile:
-        return Response(
-            {
-                'success': False,
-                'moderation_action': 'warning',
-                'warning_count': 1,
-                'error': f'WARNING: {reason} Your content was NOT published to others.',
-            },
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    profile.warning_count += 1
-    if profile.warning_count == 1:
-        action = 'warning'
-        profile.save(update_fields=['warning_count', 'updated_at'])
-        ContentModerationLog.objects.create(
-            user_email=profile.email,
-            content_type=content_type,
-            caption=text[:300],
-            reason=reason,
-            action_taken=action,
-        )
-        return Response(
-            {
-                'success': False,
-                'moderation_action': 'warning',
-                'warning_count': 1,
-                'error': (
-                    'WARNING (Strike 1 of 2): Only repair, fix, and trade photos/videos are allowed on LocalFix. '
-                    'Your post was blocked and will NOT appear to others. Posting non-fix content again will lock your account for 7 days (and 30 days on repeat offense).'
-                ),
-            },
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    if profile.warning_count == 2:
-        lock_days = 7
-        action = 'locked_7_days'
-        profile.lock_reason = 'Second non-fix content violation (7-day lock)'
-    else:
-        lock_days = 30
-        action = 'locked_30_days'
-        profile.lock_reason = 'Repeated non-fix content violation (30-day / 1-month lock)'
-
-    profile.locked_until = now + timedelta(days=lock_days)
-    profile.save(update_fields=['warning_count', 'locked_until', 'lock_reason', 'updated_at'])
-    ContentModerationLog.objects.create(
-        user_email=profile.email,
+    return _apply_moderation_strike(
+        profile,
         content_type=content_type,
-        caption=text[:300],
-        reason=reason,
-        action_taken=action,
-    )
-    unlock_str = profile.locked_until.strftime('%Y-%m-%d %H:%M UTC')
-    return Response(
-        {
-            'success': False,
-            'moderation_action': action,
-            'warning_count': profile.warning_count,
-            'locked_until': profile.locked_until.isoformat(),
-            'error': (
-                f'ACCOUNT LOCKED FOR {lock_days} DAYS: You uploaded non-fix content after receiving a warning. '
-                f'Your post was NOT shown to others and your account is locked until {unlock_str}.'
-            ),
-        },
-        status=status.HTTP_403_FORBIDDEN,
+        caption=text,
+        reason='Non-fix or off-topic post detected. LocalFix only allows posts about real fixes, repairs, trades, and legitimate services.',
     )
 
 
@@ -897,10 +1091,18 @@ def feed_view(request):
             follower_counts[k] = follower_counts.get(k, 0) + 1
 
         for post in posts:
+            if not _is_content_safe_for_public_feed(
+                text=post.text,
+                profession=post.badge_title,
+                media_urls=[post.image_url, post.video_url],
+            ):
+                continue
             item = FeedPostSerializer(post).data
             item['liked_by_me'] = post.id in liked_ids
             em = (post.author_email or '').lower()
             author_prof = profiles_by_email.get(em)
+            if author_prof and not _is_content_safe_for_public_feed(text='', profession=author_prof.trade):
+                continue
             is_company = bool(
                 author_prof and (author_prof.is_company_verified or author_prof.email.lower().endswith('@localfix.com'))
             )
@@ -908,6 +1110,7 @@ def feed_view(request):
             item['author_is_verified'] = is_company or is_paid
             item['author_is_company'] = is_company
             item['author_role'] = author_prof.role if author_prof else 'Customer'
+            item['author_profession'] = (author_prof.trade if author_prof and author_prof.trade else post.badge_title)
             item['author_is_following'] = em in following_set
             item['author_follows_me'] = em in followers_of_me_set
             item['author_in_my_team'] = em in team_set
@@ -920,11 +1123,38 @@ def feed_view(request):
     author_email = (request.data.get('author_email') or '').strip().lower()
     caption_text = (request.data.get('text') or '').strip()
     badge_cat = (request.data.get('badge_title') or '').strip()
-    mod_block = _moderate_fixes_only_content(author_email, caption_text, 'feed_post', category=badge_cat)
+    profession = (request.data.get('profession') or '').strip()
+    if not profession:
+        return Response(
+            {
+                'success': False,
+                'moderation_action': 'missing_profession',
+                'error': 'Please enter your profession before posting (e.g. Electrician, Plumber, Tailor, Watchmaker).',
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    mod_block = _moderate_fixes_only_content(
+        author_email,
+        caption_text,
+        'feed_post',
+        category=badge_cat,
+        profession=profession,
+        media_urls=[request.data.get('image_url'), request.data.get('video_url')],
+    )
     if mod_block is not None:
         return mod_block
 
-    serializer = FeedPostSerializer(data=request.data)
+    # Save valid custom profession to user's profile so everyone builds their real profession
+    if author_email and profession:
+        prof_obj = UserProfile.objects.filter(email__iexact=author_email).first()
+        if prof_obj and prof_obj.trade != profession:
+            prof_obj.trade = profession[:120]
+            prof_obj.save(update_fields=['trade', 'updated_at'])
+
+    post_payload = dict(request.data)
+    post_payload['badge_title'] = profession[:120]
+    serializer = FeedPostSerializer(data=post_payload)
     if serializer.is_valid():
         post = serializer.save()
         data = FeedPostSerializer(post).data
@@ -941,7 +1171,33 @@ def feed_delete_view(request, post_id):
         return Response({'success': False, 'error': 'Post not found.'}, status=status.HTTP_404_NOT_FOUND)
     if requester and post.author_email.lower() != requester:
         return Response({'success': False, 'error': 'You can only delete your own posts.'}, status=status.HTTP_403_FORBIDDEN)
+
+    # Also remove any matching video on the Watch (Reels) page so deleted posts never linger on Watch!
+    if post.video_url:
+        VideoReel.objects.filter(video_url=post.video_url).delete()
+    if post.author_email and post.text:
+        VideoReel.objects.filter(creator_email__iexact=post.author_email, caption=post.text).delete()
+
     post.delete()
+    return Response({'success': True})
+
+
+@api_view(['DELETE'])
+def reel_delete_view(request, reel_id):
+    requester = (request.query_params.get('email') or request.headers.get('X-User-Email') or '').strip().lower()
+    reel = VideoReel.objects.filter(id=reel_id).first()
+    if not reel:
+        return Response({'success': False, 'error': 'Video not found.'}, status=status.HTTP_404_NOT_FOUND)
+    if requester and reel.creator_email.lower() != requester:
+        return Response({'success': False, 'error': 'You can only delete your own videos.'}, status=status.HTTP_403_FORBIDDEN)
+
+    # Also remove any matching video post on the Home feed
+    if reel.video_url:
+        FeedPost.objects.filter(video_url=reel.video_url).delete()
+    if reel.creator_email and reel.caption:
+        FeedPost.objects.filter(author_email__iexact=reel.creator_email, text=reel.caption).delete()
+
+    reel.delete()
     return Response({'success': True})
 
 
@@ -1040,8 +1296,19 @@ def reels_view(request):
         liked_ids = set()
         if user_email:
             liked_ids = set(ReelLike.objects.filter(user_email=user_email).values_list('reel_id', flat=True))
+        profiles_by_email = {p.email.lower(): p for p in UserProfile.objects.all()}
         serialized = []
         for reel in reels:
+            reel_combined = f"{reel.title or ''} {reel.caption or ''}".strip()
+            if not _is_content_safe_for_public_feed(
+                text=reel_combined,
+                profession=reel.trade_tag,
+                media_urls=[reel.video_url, reel.thumbnail_url],
+            ):
+                continue
+            creator_prof = profiles_by_email.get((reel.creator_email or '').lower())
+            if creator_prof and not _is_content_safe_for_public_feed(text='', profession=creator_prof.trade):
+                continue
             item = VideoReelSerializer(reel).data
             item['liked_by_me'] = reel.id in liked_ids
             serialized.append(item)
@@ -1050,11 +1317,37 @@ def reels_view(request):
     creator_email = (request.data.get('creator_email') or '').strip().lower()
     reel_text = f"{request.data.get('title') or ''} {request.data.get('caption') or ''}".strip()
     reel_cat = (request.data.get('trade_tag') or '').strip()
-    mod_block = _moderate_fixes_only_content(creator_email, reel_text, 'video_reel', category=reel_cat)
+    profession = (request.data.get('profession') or reel_cat or '').strip()
+    if not profession:
+        return Response(
+            {
+                'success': False,
+                'moderation_action': 'missing_profession',
+                'error': 'Please enter your profession before posting a video.',
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    mod_block = _moderate_fixes_only_content(
+        creator_email,
+        reel_text,
+        'video_reel',
+        category=reel_cat,
+        profession=profession,
+        media_urls=[request.data.get('video_url'), request.data.get('thumbnail_url')],
+    )
     if mod_block is not None:
         return mod_block
 
-    serializer = VideoReelSerializer(data=request.data)
+    if creator_email and profession:
+        prof_obj = UserProfile.objects.filter(email__iexact=creator_email).first()
+        if prof_obj and prof_obj.trade != profession:
+            prof_obj.trade = profession[:120]
+            prof_obj.save(update_fields=['trade', 'updated_at'])
+
+    reel_payload = dict(request.data)
+    reel_payload['trade_tag'] = profession[:60]
+    serializer = VideoReelSerializer(data=reel_payload)
     if serializer.is_valid():
         reel = serializer.save()
         data = VideoReelSerializer(reel).data
@@ -1491,7 +1784,11 @@ def stories_view(request):
             team_set = emp_emails | boss_emails
             allowed_authors = following_set | team_set | {viewer_email}
             active_stories = [s for s in active_stories if (s.author_email or '').strip().lower() in allowed_authors]
-        items = [_serialize_story(s, profiles_by_email, following_set, now) for s in active_stories]
+        items = [
+            _serialize_story(s, profiles_by_email, following_set, now)
+            for s in active_stories
+            if _is_content_safe_for_public_feed(text=s.caption, profession=s.author_role, media_urls=[s.media_url])
+        ]
         return Response({'success': True, 'stories': items})
 
     author_email = (request.data.get('author_email') or '').strip().lower()
@@ -1503,7 +1800,7 @@ def stories_view(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    mod_block = _moderate_fixes_only_content(author_email, caption, 'story')
+    mod_block = _moderate_fixes_only_content(author_email, caption, 'story', media_urls=[media_url])
     if mod_block is not None:
         return mod_block
 
@@ -1779,6 +2076,22 @@ def _serialize_live_stream(session, following_set=None, team_set=None, profiles_
             guest_requests = []
     except Exception:
         guest_requests = []
+    try:
+        cohosts = json.loads(session.cohosts_json or '[]')
+        if not isinstance(cohosts, list):
+            cohosts = []
+    except Exception:
+        cohosts = []
+    # Backwards-compat: if legacy cohost_email is set but cohosts list is empty, mirror it
+    if not cohosts and session.cohost_email:
+        cohosts = [{
+            'email': session.cohost_email,
+            'name': session.cohost_name or session.cohost_email.split('@')[0],
+            'avatar': session.cohost_avatar or '',
+            'points': session.battle_guest_points,
+            'is_muted': False,
+            'seat_index': 1,
+        }]
     return {
         'id': session.id,
         'host_email': session.host_email,
@@ -1789,6 +2102,8 @@ def _serialize_live_stream(session, following_set=None, team_set=None, profiles_
         'host_city': (prof.city if prof and prof.city else session.host_city),
         'host_is_verified': is_verified,
         'title': session.title,
+        'fixer_group': session.fixer_group or 'All Fixers',
+        'room_mode': session.room_mode or 'video',
         'is_active': session.is_active,
         'viewer_count': session.viewer_count,
         'likes_count': session.likes_count,
@@ -1800,6 +2115,7 @@ def _serialize_live_stream(session, following_set=None, team_set=None, profiles_
         'cohost_email': session.cohost_email or '',
         'cohost_name': session.cohost_name or '',
         'cohost_avatar': session.cohost_avatar or '',
+        'cohosts': cohosts[:7],
         'battle_host_points': session.battle_host_points,
         'battle_guest_points': session.battle_guest_points,
         'battle_ends_at': session.battle_ends_at.isoformat() if session.battle_ends_at else None,
@@ -1814,8 +2130,8 @@ def _serialize_live_stream(session, following_set=None, team_set=None, profiles_
 @api_view(['GET'])
 def live_streams_list_view(request):
     viewer_email = (request.query_params.get('viewerEmail') or request.query_params.get('email') or '').strip().lower()
-    cutoff = timezone.now() - timedelta(seconds=120)
-    # Auto-expire stale streams whose host stopped sending heartbeats
+    cutoff = timezone.now() - timedelta(seconds=45)
+    # Auto-expire stale streams whose host stopped sending heartbeats (strictly live-now only!)
     LiveStreamSession.objects.filter(is_active=True, last_heartbeat_at__lt=cutoff).update(
         is_active=False,
         ended_at=timezone.now(),
@@ -1860,6 +2176,10 @@ def live_stream_start_view(request):
     host_trade = (request.data.get('host_trade') or (profile.trade if profile else 'Verified Member')).strip()
     host_city = (request.data.get('host_city') or (profile.city if profile else '')).strip()
     title = (request.data.get('title') or f'Live Fix with {host_name}').strip()[:160]
+    fixer_group = (request.data.get('fixer_group') or 'All Fixers').strip()[:64]
+    room_mode = (request.data.get('room_mode') or 'video').strip().lower()
+    if room_mode not in ('video', 'multiplayer', 'voice_stage'):
+        room_mode = 'video'
 
     now = timezone.now()
     # Mark host online
@@ -1877,7 +2197,15 @@ def live_stream_start_view(request):
     initial_comments = [
         {
             'user': 'LocalFix Live',
-            'text': f'{host_name} just went LIVE! Tap Heart to send likes or Gift to send Worker Tools!',
+            'text': (
+                f'🎙️ {host_name} started a Voice Group Call! Request Mic to come up and talk.'
+                if room_mode == 'voice_stage'
+                else (
+                    f'🎮 {host_name} started a 4-Player Live Room! Request to join a player seat!'
+                    if room_mode == 'multiplayer'
+                    else f'{host_name} just went LIVE! Tap Heart to send likes or Gift to send Worker Tools!'
+                )
+            ),
             'is_gift': False,
         }
     ]
@@ -1889,6 +2217,8 @@ def live_stream_start_view(request):
         host_trade=host_trade,
         host_city=host_city,
         title=title,
+        fixer_group=fixer_group,
+        room_mode=room_mode,
         is_active=True,
         viewer_count=1,
         likes_count=0,
@@ -1995,9 +2325,99 @@ def live_stream_leave_view(request, stream_id):
     session = LiveStreamSession.objects.filter(id=stream_id).first()
     if not session:
         return Response({'success': True})
+    viewer_name = (request.data.get('viewer_name') or '').strip()
+    viewer_email = (request.data.get('viewer_email') or '').strip().lower()
     session.viewer_count = max(1, session.viewer_count - 1)
-    session.save(update_fields=['viewer_count'])
+    update_fields = ['viewer_count']
+
+    if viewer_name or viewer_email:
+        display_name = viewer_name or viewer_email.split('@')[0] or 'Viewer'
+        try:
+            comments = json.loads(session.comments_json or '[]')
+            if not isinstance(comments, list):
+                comments = []
+        except Exception:
+            comments = []
+        try:
+            events = json.loads(session.events_json or '[]')
+            if not isinstance(events, list):
+                events = []
+        except Exception:
+            events = []
+        next_event_id = (events[-1].get('id', 0) if events and isinstance(events[-1], dict) else 0) + 1
+        comments.append({'user': display_name, 'text': 'left the live 👋', 'is_gift': False})
+        events.append({'id': next_event_id, 'type': 'leave', 'user': display_name})
+        session.comments_json = json.dumps(comments[-60:])
+        session.events_json = json.dumps(events[-50:])
+        update_fields.extend(['comments_json', 'events_json'])
+
+        # If they were on stage / voice call, remove them automatically too
+        if viewer_email:
+            try:
+                cohosts = json.loads(session.cohosts_json or '[]')
+                if isinstance(cohosts, list):
+                    filtered = [c for c in cohosts if (c.get('email') or '').lower() != viewer_email]
+                    if len(filtered) != len(cohosts):
+                        session.cohosts_json = json.dumps(filtered)
+                        update_fields.append('cohosts_json')
+                        if not filtered:
+                            session.cohost_mode = 'none'
+                            session.cohost_email = ''
+                            session.cohost_name = ''
+                            session.cohost_avatar = ''
+                            update_fields.extend(['cohost_mode', 'cohost_email', 'cohost_name', 'cohost_avatar'])
+            except Exception:
+                pass
+
+    session.save(update_fields=list(dict.fromkeys(update_fields)))
     return Response({'success': True, 'viewer_count': session.viewer_count})
+
+
+@api_view(['POST'])
+def live_stream_invite_view(request, stream_id):
+    """Share/invite an online user who is NOT currently in the Live stream."""
+    session = LiveStreamSession.objects.filter(id=stream_id, is_active=True).first()
+    if not session:
+        return Response({'success': False, 'error': 'Live stream is not active.'}, status=status.HTTP_404_NOT_FOUND)
+    sender_email = (request.data.get('sender_email') or '').strip().lower()
+    sender_name = (request.data.get('sender_name') or 'LocalFix User').strip()
+    target_email = (request.data.get('target_email') or '').strip().lower()
+    target_name = (request.data.get('target_name') or target_email.split('@')[0] or 'Friend').strip()
+    if not target_email:
+        return Response({'success': False, 'error': 'target_email is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    _push_notification(
+        recipient_email=target_email,
+        actor_email=sender_email or session.host_email,
+        actor_name=sender_name,
+        notif_type='live',
+        title=f'🔴 {sender_name} invited you to LIVE!',
+        body=f'Join "{session.title}" ({session.fixer_group}) with {session.host_name} right now!',
+        ref_id=str(session.id),
+    )
+
+    # Also drop a direct chat message so they see the invite in Messenger too
+    if sender_email and sender_email != target_email:
+        try:
+            ChatMessage.objects.create(
+                sender_email=sender_email,
+                recipient_email=target_email,
+                text=f'🔴 Come join this LocalFix LIVE right now: "{session.title}" ({session.fixer_group}) with {session.host_name}!',
+            )
+        except Exception:
+            pass
+
+    session.shares_count += 1
+    try:
+        comments = json.loads(session.comments_json or '[]')
+        if not isinstance(comments, list):
+            comments = []
+    except Exception:
+        comments = []
+    comments.append({'user': sender_name, 'text': f'invited {target_name} to join the LIVE! 🚀', 'is_gift': False})
+    session.comments_json = json.dumps(comments[-60:])
+    session.save(update_fields=['shares_count', 'comments_json'])
+    return Response({'success': True, 'stream': _serialize_live_stream(session)})
 
 
 @api_view(['POST'])
@@ -2050,6 +2470,18 @@ def live_stream_interact_view(request, stream_id):
         session.events_json = json.dumps(events[-50:])
         session.save(update_fields=['shares_count', 'comments_json', 'events_json'])
     elif action == 'gift':
+        sender_email = (request.data.get('user_email') or request.data.get('sender_email') or request.headers.get('X-User-Email') or '').strip().lower()
+        host_email = (session.host_email or '').strip().lower()
+        if (sender_email and host_email and sender_email == host_email) or (
+            not sender_email and user_name.strip().lower() == (session.host_name or '').strip().lower()
+        ):
+            return Response(
+                {
+                    'success': False,
+                    'error': 'Streamers cannot send gifts to themselves.',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         gift_name = (request.data.get('gift_name') or 'Wrench').strip()
         gift_emoji = (request.data.get('gift_emoji') or '🔧').strip()
         coins = max(1, int(request.data.get('coins') or 10))
@@ -2058,15 +2490,56 @@ def live_stream_interact_view(request, stream_id):
         session.gift_coins += coins
         update_fields = ['gift_coins', 'comments_json', 'events_json']
         target_label = ''
-        if session.cohost_mode == 'battle':
-            if target == 'guest':
-                session.battle_guest_points += coins
-                update_fields.append('battle_guest_points')
-                target_label = f' to {session.cohost_name or "Challenger"}'
-            else:
+        recipient_email = session.host_email
+        try:
+            cohosts = json.loads(session.cohosts_json or '[]')
+            if not isinstance(cohosts, list):
+                cohosts = []
+        except Exception:
+            cohosts = []
+
+        if session.cohost_mode == 'battle' or (target and target != 'host'):
+            if target == 'host':
                 session.battle_host_points += coins
                 update_fields.append('battle_host_points')
                 target_label = f' to {session.host_name}'
+                recipient_email = session.host_email
+            elif target == 'guest':
+                session.battle_guest_points += coins
+                update_fields.append('battle_guest_points')
+                if cohosts:
+                    cohosts[0]['points'] = int(cohosts[0].get('points') or 0) + coins
+                    session.cohosts_json = json.dumps(cohosts)
+                    update_fields.append('cohosts_json')
+                    recipient_email = cohosts[0].get('email') or session.cohost_email or session.host_email
+                    target_label = f' to {cohosts[0].get("name") or session.cohost_name or "Challenger"}'
+                else:
+                    recipient_email = session.cohost_email or session.host_email
+                    target_label = f' to {session.cohost_name or "Challenger"}'
+            else:
+                # 4-Player / Multi-Guest target by email
+                matched_cohost = next((c for c in cohosts if (c.get('email') or '').lower() == target), None)
+                if matched_cohost:
+                    matched_cohost['points'] = int(matched_cohost.get('points') or 0) + coins
+                    session.cohosts_json = json.dumps(cohosts)
+                    update_fields.append('cohosts_json')
+                    if cohosts and (cohosts[0].get('email') or '').lower() == target:
+                        session.battle_guest_points = matched_cohost['points']
+                        update_fields.append('battle_guest_points')
+                    recipient_email = matched_cohost.get('email') or session.host_email
+                    target_label = f' to {matched_cohost.get("name") or "Player"}'
+                else:
+                    session.battle_host_points += coins
+                    update_fields.append('battle_host_points')
+                    target_label = f' to {session.host_name}'
+
+        # Credit recipient's LocalFix Wallet (100 coins = $1.00 USD creator/game earnings)
+        if recipient_email:
+            rec_profile = UserProfile.objects.filter(email__iexact=recipient_email).first()
+            if rec_profile:
+                rec_profile.wallet_coins = (rec_profile.wallet_coins or 0) + coins
+                rec_profile.wallet_balance_usd = (rec_profile.wallet_balance_usd or Decimal('0.00')) + (Decimal(coins) * Decimal('0.01'))
+                rec_profile.save(update_fields=['wallet_coins', 'wallet_balance_usd'])
         comments.append({
             'user': user_name,
             'text': f'sent {gift_emoji} {gift_name} ({coins} coins){target_label}!',
@@ -2211,7 +2684,7 @@ def live_guest_request_view(request, stream_id):
     name = (request.data.get('name') or email.split('@')[0] or 'Viewer').strip()
     avatar = (request.data.get('avatar') or '').strip()
     mode = (request.data.get('mode') or 'talk').strip().lower()
-    if mode not in ('talk', 'battle'):
+    if mode not in ('talk', 'battle', 'voice'):
         mode = 'talk'
     if not email:
         return Response({'success': False, 'error': 'email is required.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -2253,12 +2726,12 @@ def live_guest_respond_view(request, stream_id):
     session = LiveStreamSession.objects.filter(id=stream_id, is_active=True).first()
     if not session:
         return Response({'success': False, 'error': 'Live stream not active.'}, status=status.HTTP_404_NOT_FOUND)
-    action = (request.data.get('action') or 'accept').strip().lower()  # accept | decline | remove | invite
+    action = (request.data.get('action') or 'accept').strip().lower()  # accept | decline | remove | invite | mute | start_battle | set_room_mode
     guest_email = (request.data.get('guest_email') or '').strip().lower()
     guest_name = (request.data.get('guest_name') or '').strip()
     guest_avatar = (request.data.get('guest_avatar') or '').strip()
     mode = (request.data.get('mode') or 'talk').strip().lower()
-    if mode not in ('talk', 'battle'):
+    if mode not in ('talk', 'battle', 'voice'):
         mode = 'talk'
 
     try:
@@ -2273,25 +2746,100 @@ def live_guest_respond_view(request, stream_id):
             comments = []
     except Exception:
         comments = []
+    try:
+        cohosts = json.loads(session.cohosts_json or '[]')
+        if not isinstance(cohosts, list):
+            cohosts = []
+    except Exception:
+        cohosts = []
 
-    if action == 'remove':
-        prev_name = session.cohost_name or 'Guest'
-        prev_mode = session.cohost_mode
-        session.cohost_mode = 'none'
-        session.cohost_email = ''
-        session.cohost_name = ''
-        session.cohost_avatar = ''
+    if action == 'set_room_mode':
+        new_room_mode = (request.data.get('room_mode') or 'video').strip().lower()
+        if new_room_mode not in ('video', 'multiplayer', 'voice_stage'):
+            new_room_mode = 'video'
+        session.room_mode = new_room_mode
+        label = (
+            '🎙️ Switched to Voice Group Call Stage! Tap Request Mic to speak.'
+            if new_room_mode == 'voice_stage'
+            else ('🎮 Switched to 4-Player Live Arena!' if new_room_mode == 'multiplayer' else '📹 Switched to Video Live!')
+        )
+        comments.append({'user': 'LocalFix Live', 'text': label, 'is_gift': False})
+        session.comments_json = json.dumps(comments[-60:])
+        session.save(update_fields=['room_mode', 'comments_json'])
+        return Response({'success': True, 'stream': _serialize_live_stream(session)})
+
+    if action == 'mute':
+        if not guest_email:
+            return Response({'success': False, 'error': 'guest_email is required to mute.'}, status=status.HTTP_400_BAD_REQUEST)
+        target_guest = next((c for c in cohosts if (c.get('email') or '').lower() == guest_email), None)
+        if target_guest:
+            if 'muted' in request.data:
+                new_muted = bool(request.data.get('muted'))
+            else:
+                new_muted = not bool(target_guest.get('is_muted', False))
+            target_guest['is_muted'] = new_muted
+            session.cohosts_json = json.dumps(cohosts)
+            comments.append({
+                'user': 'LocalFix Live',
+                'text': f'🔇 Host muted {target_guest.get("name") or "speaker"}.' if new_muted else f'🎙️ Host unmuted {target_guest.get("name") or "speaker"}.',
+                'is_gift': False,
+            })
+            session.comments_json = json.dumps(comments[-60:])
+            session.save(update_fields=['cohosts_json', 'comments_json'])
+        return Response({'success': True, 'stream': _serialize_live_stream(session)})
+
+    if action == 'start_battle':
+        session.cohost_mode = 'battle'
         session.battle_host_points = 0
         session.battle_guest_points = 0
-        session.battle_ends_at = None
+        for c in cohosts:
+            c['points'] = 0
+        session.cohosts_json = json.dumps(cohosts)
+        session.battle_ends_at = timezone.now() + timedelta(minutes=3)
+        player_count = 1 + len(cohosts)
         comments.append({
             'user': 'LocalFix Live',
-            'text': f'PK Battle with {prev_name} ended!' if prev_mode == 'battle' else f'{prev_name} left the stage.',
-            'is_gift': False,
+            'text': f'⚔️ {player_count}-PLAYER LIVE BATTLE STARTED! Send gifts to boost your favorite player & earn wallet coins!',
+            'is_gift': True,
         })
         session.comments_json = json.dumps(comments[-60:])
+        session.save(update_fields=['cohost_mode', 'cohosts_json', 'battle_host_points', 'battle_guest_points', 'battle_ends_at', 'comments_json'])
+        return Response({'success': True, 'stream': _serialize_live_stream(session)})
+
+    if action == 'remove':
+        if guest_email:
+            removed = next((c for c in cohosts if (c.get('email') or '').lower() == guest_email), None)
+            cohosts = [c for c in cohosts if (c.get('email') or '').lower() != guest_email]
+            removed_name = (removed.get('name') if removed else '') or session.cohost_name or 'Guest'
+            comments.append({
+                'user': 'LocalFix Live',
+                'text': f'{removed_name} left the stage.',
+                'is_gift': False,
+            })
+        else:
+            cohosts = []
+            comments.append({
+                'user': 'LocalFix Live',
+                'text': 'Host ended the multi-player stage.',
+                'is_gift': False,
+            })
+        session.cohosts_json = json.dumps(cohosts)
+        if cohosts:
+            session.cohost_email = cohosts[0].get('email', '')
+            session.cohost_name = cohosts[0].get('name', '')
+            session.cohost_avatar = cohosts[0].get('avatar', '')
+            session.battle_guest_points = int(cohosts[0].get('points') or 0)
+        else:
+            session.cohost_mode = 'none'
+            session.cohost_email = ''
+            session.cohost_name = ''
+            session.cohost_avatar = ''
+            session.battle_host_points = 0
+            session.battle_guest_points = 0
+            session.battle_ends_at = None
+        session.comments_json = json.dumps(comments[-60:])
         session.save(update_fields=[
-            'cohost_mode', 'cohost_email', 'cohost_name', 'cohost_avatar',
+            'cohost_mode', 'cohost_email', 'cohost_name', 'cohost_avatar', 'cohosts_json',
             'battle_host_points', 'battle_guest_points', 'battle_ends_at', 'comments_json',
         ])
         return Response({'success': True, 'stream': _serialize_live_stream(session)})
@@ -2302,7 +2850,8 @@ def live_guest_respond_view(request, stream_id):
         session.save(update_fields=['guest_requests_json'])
         return Response({'success': True, 'stream': _serialize_live_stream(session)})
 
-    # accept or invite: bring guest up in Talk mode (no battle) OR PK Battle mode!
+    # accept or invite: up to 3 guests (4 players total) in video/multiplayer, or up to 7 speakers in voice_stage!
+    max_guests = 7 if session.room_mode == 'voice_stage' else 3
     matched = next((r for r in reqs if (r.get('email') or '').lower() == guest_email), None)
     if matched:
         guest_name = guest_name or matched.get('name') or guest_email.split('@')[0]
@@ -2315,35 +2864,153 @@ def live_guest_respond_view(request, stream_id):
             guest_name = guest_name or prof.name
             guest_avatar = guest_avatar or prof.avatar_url
 
+    if guest_email:
+        existing = next((c for c in cohosts if (c.get('email') or '').lower() == guest_email), None)
+        if not existing:
+            if len(cohosts) >= max_guests:
+                return Response(
+                    {'success': False, 'error': f'Stage is full (max {max_guests + 1} players/speakers).'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            cohosts.append({
+                'email': guest_email,
+                'name': guest_name or guest_email.split('@')[0] or 'Player',
+                'avatar': guest_avatar,
+                'points': 0,
+                'is_muted': False,
+                'seat_index': len(cohosts) + 1,
+                'joined_at': timezone.now().isoformat(),
+            })
+
     session.guest_requests_json = json.dumps(reqs[-20:])
-    session.cohost_mode = mode
-    session.cohost_email = guest_email
-    session.cohost_name = guest_name or 'Guest'
-    session.cohost_avatar = guest_avatar
+    session.cohosts_json = json.dumps(cohosts)
+    if len(cohosts) > 1 and session.room_mode == 'video':
+        session.room_mode = 'multiplayer'
+    session.cohost_mode = 'battle' if mode == 'battle' else ('talk' if cohosts else 'none')
+    if cohosts:
+        session.cohost_email = cohosts[0].get('email', '')
+        session.cohost_name = cohosts[0].get('name', '')
+        session.cohost_avatar = cohosts[0].get('avatar', '')
+
     if mode == 'battle':
         session.battle_host_points = 0
         session.battle_guest_points = 0
+        for c in cohosts:
+            c['points'] = 0
+        session.cohosts_json = json.dumps(cohosts)
         session.battle_ends_at = timezone.now() + timedelta(minutes=3)
         comments.append({
             'user': 'LocalFix Live',
-            'text': f'⚔️ PK BATTLE STARTED: {session.host_name} VS {session.cohost_name}! Send gifts to boost your side!',
+            'text': f'⚔️ {1 + len(cohosts)}-PLAYER PK BATTLE: {session.host_name} + {len(cohosts)} challenger(s)! Send gifts to win coins!',
             'is_gift': True,
         })
     else:
-        session.battle_host_points = 0
-        session.battle_guest_points = 0
-        session.battle_ends_at = None
         comments.append({
             'user': 'LocalFix Live',
-            'text': f'🎙️ {session.cohost_name} joined the live stage to talk!',
+            'text': f'🎙️ {guest_name or "Guest"} came up on stage ({1 + len(cohosts)}/{max_guests + 1})!',
             'is_gift': False,
         })
     session.comments_json = json.dumps(comments[-60:])
     session.save(update_fields=[
-        'guest_requests_json', 'cohost_mode', 'cohost_email', 'cohost_name', 'cohost_avatar',
-        'battle_host_points', 'battle_guest_points', 'battle_ends_at', 'comments_json',
+        'guest_requests_json', 'room_mode', 'cohost_mode', 'cohost_email', 'cohost_name', 'cohost_avatar',
+        'cohosts_json', 'battle_host_points', 'battle_guest_points', 'battle_ends_at', 'comments_json',
     ])
     return Response({'success': True, 'stream': _serialize_live_stream(session)})
+
+
+# ---- LIVE GAME WINNINGS & GIFT COINS WALLET + WITHDRAWAL REQUESTS ----
+
+@api_view(['GET'])
+def wallet_summary_view(request):
+    email = (request.query_params.get('email') or request.headers.get('X-User-Email') or '').strip().lower()
+    if not email:
+        return Response({'success': False, 'error': 'email is required.'}, status=status.HTTP_400_BAD_REQUEST)
+    profile = UserProfile.objects.filter(email__iexact=email).first()
+    coins = int(profile.wallet_coins or 0) if profile else 0
+    balance_usd = float(profile.wallet_balance_usd or Decimal('0.00')) if profile else 0.0
+    withdrawals = WithdrawalRequest.objects.filter(user_email__iexact=email)[:20]
+    return Response({
+        'success': True,
+        'wallet_coins': coins,
+        'wallet_balance_usd': round(balance_usd, 2),
+        'coin_rate_usd': 0.01,
+        'min_withdraw_coins': 500,
+        'min_withdraw_usd': 5.00,
+        'withdrawals': [
+            {
+                'id': w.id,
+                'amount_coins': w.amount_coins,
+                'amount_usd': float(w.amount_usd),
+                'payout_method': w.payout_method,
+                'bank_name': w.bank_name,
+                'account_number': w.account_number,
+                'account_name': w.account_name,
+                'status': w.status,
+                'created_at': w.created_at.isoformat(),
+            }
+            for w in withdrawals
+        ],
+    })
+
+
+@api_view(['POST'])
+def wallet_withdraw_view(request):
+    email = (request.data.get('email') or request.headers.get('X-User-Email') or '').strip().lower()
+    if not email:
+        return Response({'success': False, 'error': 'email is required.'}, status=status.HTTP_400_BAD_REQUEST)
+    profile = UserProfile.objects.filter(email__iexact=email).first()
+    if not profile:
+        return Response({'success': False, 'error': 'Account not found.'}, status=status.HTTP_404_NOT_FOUND)
+    try:
+        amount_coins = int(request.data.get('amount_coins') or 0)
+    except (TypeError, ValueError):
+        amount_coins = 0
+    if amount_coins < 500:
+        return Response({'success': False, 'error': 'Minimum withdrawal is 500 coins ($5.00).'}, status=status.HTTP_400_BAD_REQUEST)
+    if (profile.wallet_coins or 0) < amount_coins:
+        return Response({'success': False, 'error': 'Insufficient coin balance.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    payout_method = (request.data.get('payout_method') or 'bank_transfer').strip().lower()
+    bank_name = (request.data.get('bank_name') or '').strip()[:120]
+    account_number = (request.data.get('account_number') or '').strip()[:80]
+    account_name = (request.data.get('account_name') or profile.name or '').strip()[:120]
+    if not bank_name or not account_number:
+        return Response({'success': False, 'error': 'Please provide your bank/wallet name and account number.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    amount_usd = (Decimal(amount_coins) * Decimal('0.01')).quantize(Decimal('0.01'))
+    profile.wallet_coins = max(0, (profile.wallet_coins or 0) - amount_coins)
+    profile.wallet_balance_usd = max(Decimal('0.00'), (profile.wallet_balance_usd or Decimal('0.00')) - amount_usd)
+    profile.save(update_fields=['wallet_coins', 'wallet_balance_usd'])
+
+    req_obj = WithdrawalRequest.objects.create(
+        user_email=email,
+        user_name=profile.name or email.split('@')[0],
+        amount_coins=amount_coins,
+        amount_usd=amount_usd,
+        payout_method=payout_method,
+        bank_name=bank_name,
+        account_number=account_number,
+        account_name=account_name,
+        status='pending',
+    )
+    _push_notification(
+        recipient_email=email,
+        actor_email='wallet@localfix.com',
+        actor_name='LocalFix Wallet',
+        notif_type='general',
+        title=f'💸 Withdrawal Requested: ${float(amount_usd):.2f}',
+        body=f'Your payout of {amount_coins} coins (${float(amount_usd):.2f}) to {bank_name} ({account_number}) is queued for settlement.',
+        ref_id=str(req_obj.id),
+    )
+    return Response({
+        'success': True,
+        'withdrawal_id': req_obj.id,
+        'amount_coins': amount_coins,
+        'amount_usd': float(amount_usd),
+        'remaining_coins': profile.wallet_coins,
+        'remaining_balance_usd': float(profile.wallet_balance_usd),
+        'status': req_obj.status,
+    }, status=status.HTTP_201_CREATED)
 
 
 # ---- REAL MARKETPLACE (BUY, SELL & RENT + VERIFIED SELLER PRIORITY) ----

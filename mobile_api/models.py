@@ -30,6 +30,7 @@ class UserProfile(models.Model):
     country_code = models.CharField(max_length=8, default='US')
     currency_code = models.CharField(max_length=8, default='USD')
     language = models.CharField(max_length=40, default='English (Global)')
+    spoken_languages = models.JSONField(default=list, blank=True)
     is_dark_mode = models.BooleanField(default=False)
     is_company_verified = models.BooleanField(default=False)
     verified_plan = models.CharField(max_length=20, blank=True, default='')
@@ -39,6 +40,8 @@ class UserProfile(models.Model):
     warning_count = models.PositiveIntegerField(default=0)
     locked_until = models.DateTimeField(null=True, blank=True)
     lock_reason = models.TextField(blank=True, default='')
+    wallet_coins = models.PositiveIntegerField(default=0)
+    wallet_balance_usd = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     created_at = models.DateTimeField(auto_now_add=True, null=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -321,6 +324,7 @@ class LiveStreamSession(models.Model):
     host_trade = models.CharField(max_length=120, blank=True, default='Verified Member')
     host_city = models.CharField(max_length=160, blank=True, default='')
     title = models.CharField(max_length=160, default='Live Fix & Q&A')
+    fixer_group = models.CharField(max_length=64, default='All Fixers')
     is_active = models.BooleanField(default=True, db_index=True)
     viewer_count = models.PositiveIntegerField(default=1)
     likes_count = models.PositiveIntegerField(default=0)
@@ -329,9 +333,11 @@ class LiveStreamSession(models.Model):
     comments_json = models.TextField(blank=True, default='[]')
     events_json = models.TextField(blank=True, default='[]')
     cohost_mode = models.CharField(max_length=20, default='none')  # none, talk, battle
+    room_mode = models.CharField(max_length=24, default='video')  # video, multiplayer, voice_stage
     cohost_email = models.EmailField(blank=True, default='')
     cohost_name = models.CharField(max_length=120, blank=True, default='')
     cohost_avatar = models.TextField(blank=True, default='')
+    cohosts_json = models.TextField(blank=True, default='[]')
     battle_host_points = models.PositiveIntegerField(default=0)
     battle_guest_points = models.PositiveIntegerField(default=0)
     battle_ends_at = models.DateTimeField(null=True, blank=True)
@@ -345,6 +351,22 @@ class LiveStreamSession(models.Model):
 
     def __str__(self):
         return f'LIVE: {self.host_name} - {self.title} (active={self.is_active})'
+
+
+class WithdrawalRequest(models.Model):
+    user_email = models.EmailField(db_index=True)
+    user_name = models.CharField(max_length=120, default='LocalFix User')
+    amount_coins = models.PositiveIntegerField(default=0)
+    amount_usd = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    payout_method = models.CharField(max_length=32, default='bank_transfer')  # bank_transfer, mobile_money, paypal
+    bank_name = models.CharField(max_length=120, blank=True, default='')
+    account_number = models.CharField(max_length=80, blank=True, default='')
+    account_name = models.CharField(max_length=120, blank=True, default='')
+    status = models.CharField(max_length=24, default='pending')  # pending, processing, completed, rejected
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
 
 
 class LiveViewerPeer(models.Model):
