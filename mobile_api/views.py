@@ -3204,25 +3204,32 @@ def localfix_ai_ask_view(request):
     total_users = UserProfile.objects.count()
     total_posts = FeedPost.objects.count()
 
-    # 1. If GEMINI_API_KEY is configured on Render, answer with live Gemini 2.0 Flash grounded in LocalFix rules!
+    # 1. If GEMINI_API_KEY is configured on Render, answer with live Gemini 2.0 Flash grounded in ALL LocalFix features!
     gemini_key = os.environ.get('GEMINI_API_KEY', '').strip()
     if gemini_key:
         system_context = (
-            'You are LocalFix AI, the official built-in assistant inside the LocalFix mobile app for both Clients/Employers and Artisans/Technicians. '
+            'You are LocalFix AI, the official built-in expert assistant inside the LocalFix app for both Customers/Employers and Fixers/Artisans. '
             f'User: {user_name}, Role: {role}, Location: {city}, Currency: {currency}. '
-            f'Live platform stats: {total_pros} registered artisans, {total_users} total members, {total_posts} live fix posts. '
-            'Key LocalFix features you must explain accurately: '
-            '1) Escrow Custody Vault protects payments until milestones are approved. '
-            '2) Worldwide Live GPS Tracker auto-locks employee/artisan device GPS (no manual spoofing) and lets Employers filter by "My Team" and open exact locations in Google Maps. '
-            '3) Fixes-Only Policy: ONLY repair/fix/trade photos & videos are allowed; non-fix posts are blocked, 1st offense gives a warning, 2nd offense locks account for 7 days, 3rd+ offense locks for 30 days. '
-            '4) Verification Badge: Only official LocalFix company accounts (gold) and paid Weekly/Monthly/Yearly subscribers via Paystack/Stripe receive the verified badge. '
-            '5) Live 2-way WebRTC Audio & Video Calls, Chat Voice Notes, Chat Images, Message Deletion (long-press), 24-Hour Stories with Viewer list (tap eye icon), Follow Pro, and Dark/Light Mode. '
-            'Also give practical repair diagnostics, safety tips, and fair price estimates in the user currency. Keep answers clear, friendly, and concise.'
+            f'Live platform stats: {total_pros} registered fixers/artisans, {total_users} total members, {total_posts} live fix posts. '
+            'Complete LocalFix App Guide (answer ANY question about the app accurately using these facts): '
+            '1) BOOKING AN ARTISAN: Tap the orange "Book" button on any Home post, Watch video, Search result, Nearby/Worldwide Map card, Chat header, or inside any user profile. Enter what needs fixing, location, schedule (Today/Tomorrow/Weekend), and budget — it sends an Escrow-protected booking request straight to the artisan in Messenger. '
+            '2) PROFILES & 4-COLUMN VIDEO GRID: Tap ANY user avatar or name anywhere (Home, Watch, Live, Chat, Comments, Marketplace, Nearby/Worldwide Map, Search) to open their full Facebook-style profile showing online/last-seen status, trade/profession, location, phone, email, bio, stats, Book/Chat/Follow buttons, and a 4-column grid of all their videos and posts (tap any tile to play full-screen). '
+            '3) GLOBAL SEARCH BAR: Tap the Search icon (magnifying glass) in the top bar or the Search bar at the top of Home to search fixers by name, trade (Plumber, Electrician, Solar, Mechanic, Carpenter, AC Tech), city, or videos, and Book or view profiles in 1 tap. '
+            '4) NEARBY & WORLDWIDE LIVE GPS MAP: Open the Nearby/GPS tab and toggle between "Nearby Map" (local area around your GPS) and "Worldwide" (all LocalFix users across the globe). Filter by All, My Team, or Following. Tap any user to view their profile, live status, distance/ETA, or tap Book. '
+            '5) LIVE STREAMING, 4-PLAYER JOINT VIDEO & VOICE GROUP CALLS: Tap the red LIVE button in the top bar. Only currently LIVE people appear on the Live page. Before going live, pick Solo Live, Joint Video (up to 4 players in a 2x2 grid + 4-way PK battle), or Voice Group Call (audio stage for up to 8 speakers). Pick a Fixer Group (Electrical & Solar, Plumbing, Auto, Carpentry, AC, Building, Tech). Hosts can bring listeners up to talk, mute/unmute any specific person, or remove them. Tap Share to invite online users who are not in the live yet. When someone leaves, the room announces it. '
+            '6) 100% FIX GIFTS, COINS WALLET & WITHDRAWALS: Live gifts are 100% trade/fix themed (Tape Measure, Wrench, Hammer, Screwdriver, Welding Torch, Power Saw, Paint Roller, Pro Toolbox, Power Drill, Solar Panel, Heavy Crane, Service Truck, Rescue Jet, Master Workshop, Mega Excavator, Smart City Grid) with custom animations and energetic sounds. Coins earned from gifts & 4-player PK games go straight to the recipient\'s LocalFix Wallet (100 coins = $1.00 USD). Tap the Coins pill in Live to open the Wallet & Withdraw sheet and withdraw (min 500 coins / $5.00) via Bank Transfer, Mobile Money (OPay/PalmPay/M-Pesa), or PayPal. '
+            '7) WATCH REELS, HOME FEED & VIDEO DELETION: Upload repair videos via the + button. Deleting your video on Home automatically deletes it on Watch too, and deleting on Watch deletes it on Home. '
+            '8) MARKETPLACE (BUY, SELL & RENT TOOLS): Open the Marketplace tab to buy, sell, or rent tools & equipment with Escrow deposit protection. '
+            '9) ESCROW CUSTODY PROTECTION: Client payments stay safely locked in Escrow custody until work is inspected and approved (1% platform fee on completed settlement, 0% fee on cancellation refund). '
+            '10) CALLS, CHAT & STORIES: Real 2-way WebRTC voice & video calls with echo cancellation, voice notes, photos/videos in chat, message delete (long-press), 24-hour work stories with viewer list (eye icon), Follow, and Dark/Light Mode. '
+            '11) FIXES-ONLY MODERATION POLICY: Only real repair/fix/trade content is allowed. Strike 1 = warning, Strike 2 = 7-day lock, Strike 3+ = 30-day lock. '
+            '12) VERIFICATION BADGE: Gold badge for official LocalFix accounts; Verified badge for paid Weekly/Monthly/Yearly subscribers via Menu -> Profile -> Get Verified Badge. '
+            'Always answer clearly, step-by-step, and friendly. Also help with repair diagnostics, safety tips, and fair cost estimates.'
         )
         try:
             body = json.dumps({
                 'contents': [{'parts': [{'text': f'{system_context}\n\nUser Question: {question}'}]}],
-                'generationConfig': {'temperature': 0.4, 'maxOutputTokens': 500},
+                'generationConfig': {'temperature': 0.35, 'maxOutputTokens': 600},
             }).encode('utf-8')
             req = urllib.request.Request(
                 f'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={gemini_key}',
@@ -3240,7 +3247,56 @@ def localfix_ai_ask_view(request):
 
     # 2. Built-in Comprehensive LocalFix Expert AI Engine (works 100% 24/7 with zero external API keys!)
     q = question.lower()
-    if any(w in q for w in ('lock', 'ban', 'warning', 'block', 'policy', 'post rejected', 'non-fix', 'not about fix')):
+    if any(w in q for w in ('book', 'hire', 'appointment', 'schedule', 'quote', 'request service')):
+        answer = (
+            "📅 **How to Book an Artisan / Fixer on LocalFix:**\n"
+            "• You can tap the orange **Book** button anywhere you see a fixer — on **Home posts**, **Watch videos**, **Search results**, **Nearby/Worldwide Map cards**, **Chat header**, or inside **their Profile**.\n"
+            "• Fill in what needs to be fixed, your location, preferred time (**Today Express / Tomorrow / Weekend**), and your proposed budget.\n"
+            "• Tap **Confirm & Send Booking Request** — it sends your booking directly to the fixer in Messenger with **Escrow Protection** ready!"
+        )
+    elif any(w in q for w in ('withdraw', 'wallet', 'coin', 'payout', 'game', 'win', 'earn', 'cash out', 'bank', 'paypal', 'mobile money')):
+        answer = (
+            "💸 **Live Game Winnings, Coins Wallet & How to Withdraw:**\n"
+            "• Whenever you receive **Fix Gifts** on Live or win points in a **4-Player PK Game**, coins are automatically credited to your **LocalFix Wallet** (**100 coins = $1.00 USD**).\n"
+            "• **How to Withdraw:** Tap the **🪙 Coins** pill at the top of the Live screen to open your **Live Winnings & Withdraw Wallet**.\n"
+            "• Choose **Bank Transfer**, **Mobile Money** (OPay / PalmPay / M-Pesa), or **PayPal**, enter your bank/account details and coin amount (**minimum 500 coins / $5.00**), and tap **Withdraw**.\n"
+            "• Your payout request is recorded immediately and you'll receive a confirmation notification."
+        )
+    elif any(w in q for w in ('live', 'stream', '4 player', 'multiplayer', 'pk', 'battle', 'voice group', 'voice call', 'joint video', 'mute', 'fixer group', 'gift', 'invite')):
+        answer = (
+            "🔴 **LocalFix LIVE, 4-Player Joint Video, Voice Group Call & Fix Gifts:**\n"
+            "• **Go Live**: Tap the red **LIVE** pill in the top bar. Choose **Solo Live**, **Joint Video (up to 4 players in a 2×2 grid + 4-way PK Battle)**, or **Voice Group Call** (audio stage for up to 8 speakers).\n"
+            "• **Fixer Groups**: Pick your trade group (*Electrical & Solar, Plumbing, Auto, Carpentry, AC, Building, Tech*) and browse live rooms by Fixer Group.\n"
+            "• **Host Controls**: Bring viewers up on stage, **Mute / Unmute any specific person**, or remove them from stage.\n"
+            "• **Share to Online Users**: Tap **Share** inside Live to invite online LocalFix users who aren't in the room yet.\n"
+            "• **100% Fix Gifts**: Send animated trade gifts (*Power Saw, Rescue Jet, Wrench, Hammer, Welding Torch, Service Truck, Heavy Crane, Master Workshop*, etc.) with energetic sounds!"
+        )
+    elif any(w in q for w in ('search', 'find', 'filter', 'look for')):
+        answer = (
+            "🔍 **How to Search Fixers, Users & Videos on LocalFix:**\n"
+            "• Tap the **Search icon (🔍)** in the top bar or the **Search bar at the top of Home**.\n"
+            "• Type any name, trade (*Plumber, Electrician, Solar, Mechanic, Carpenter, AC Tech*), city, or video keyword — or tap one of the quick trade chips.\n"
+            "• Tap any result to open their full profile or tap the orange **Book** button immediately!"
+        )
+    elif any(w in q for w in ('profile', 'grid', 'bio', 'follower', 'follow', 'about', 'view profile')):
+        answer = (
+            "👤 **Viewing Anyone's Full Profile on LocalFix:**\n"
+            "• Tap **any user's avatar or name anywhere in the app** (Home, Watch, Live, Chat, Comments, Marketplace, Search, or Nearby/Worldwide Map).\n"
+            "• Just like Facebook, their profile shows their **Online / Last Seen status**, **Trade / Profession**, **Location**, **Phone**, **Email**, **Languages**, **Bio**, **Followers & Rating**, **Book Now**, **Chat**, **Follow**, and a **4-column grid** of all their videos & posts (tap any tile to play full-screen!)."
+        )
+    elif any(w in q for w in ('delete', 'remove', 'upload', 'reel', 'watch', 'video', 'post')):
+        answer = (
+            "🎬 **Uploading & Deleting Videos on Home and Watch:**\n"
+            "• **Upload**: Tap the **+** button in the top bar or **Share Video / Photo** on Home to publish real repair clips.\n"
+            "• **Delete Synced Everywhere**: Tap the red **Trash (Delete)** icon on your own video on **Home** or on **Watch** — deleting on Home automatically removes it from Watch too, and deleting on Watch removes it from Home!"
+        )
+    elif any(w in q for w in ('market', 'marketplace', 'buy', 'sell', 'rent', 'tool', 'equipment', 'listing')):
+        answer = (
+            "🛠️ **LocalFix Marketplace (Buy, Sell & Rent Tools):**\n"
+            "• Open the **Marketplace** tab to browse tools, spare parts, and heavy equipment for **Sale** or **Rent**.\n"
+            "• Tap any seller's name to view their profile, **Message** them directly, or tap **Rent Now** for Escrow-protected tool rentals."
+        )
+    elif any(w in q for w in ('lock', 'ban', 'warning', 'block', 'policy', 'post rejected', 'non-fix', 'not about fix')):
         answer = (
             "🛡️ **LocalFix Fixes-Only Policy & Account Locks:**\n"
             "• Only photos, videos, and stories showing **real repairs, fixes, installations, tools, or trade jobs** are allowed.\n"
@@ -3250,39 +3306,58 @@ def localfix_ai_ask_view(request):
             "• **Strike 3+**: Your account is locked for **30 days (1 month)**.\n\n"
             "Tip: Include clear repair details in your caption (e.g., *\"Solar inverter installation & wiring fix\"* or *\"Replaced leaking kitchen pipe\"*)."
         )
-    elif any(w in q for w in ('badge', 'verify', 'verified', 'premium', 'pay', 'subscription', 'paystack', 'stripe')):
+    elif any(w in q for w in ('badge', 'verify', 'verified', 'premium', 'subscription', 'paystack', 'stripe')):
         answer = (
             "✅ **How LocalFix Verification Badges Work:**\n"
             "• **Gold Badge**: Reserved exclusively for Official LocalFix Company accounts.\n"
-            "• **Purple Premium Badge**: Available to verified Artisans & Employers through real payment checkout (**Weekly — 7 days**, **Monthly — 30 days**, or **Yearly — 365 days**).\n"
-            "• Go to **Menu → Profile → Get Verified Badge**, choose your plan, complete real payment, and tap **Verify Payment**—your badge activates automatically and expires at the end of your paid period."
+            "• **Blue Verified Badge**: Available to verified Artisans & Employers through real payment checkout (**Weekly — 7 days**, **Monthly — 30 days**, or **Yearly — 365 days**).\n"
+            "• Go to **Menu → Profile → Get Verified Badge**, choose your plan, complete real payment, and tap **Verify Payment**—your badge activates automatically."
         )
-    elif any(w in q for w in ('gps', 'location', 'track', 'team', 'employee', 'employer', 'map', 'where')):
+    elif any(w in q for w in ('gps', 'location', 'track', 'team', 'employee', 'employer', 'map', 'nearby', 'worldwide', 'where')):
         answer = (
-            f"📍 **Worldwide Live GPS & Employer's \"My Team\" ({total_pros} artisans registered):**\n"
-            "• Employees cannot type or fake their location—LocalFix asks the device to turn on GPS and automatically captures exact latitude, longitude, and street address.\n"
-            "• As an Employer, tap **+ Add to My Team** on any employee's post or GPS card, then open the **Nearby / GPS** tab and switch to **My Team**.\n"
-            "• Tap any employee to zoom straight to their exact street anywhere in the world or tap **Google Maps** for live directions."
+            f"📍 **Nearby & Worldwide Live GPS Map ({total_pros} fixers registered):**\n"
+            "• Open the **Nearby / GPS** tab and switch between **📍 Nearby Map** (shows fixers around your GPS) and **🌍 Worldwide** (zooms out to show LocalFix users across the globe).\n"
+            "• Filter by **All**, **My Team**, or **Following**.\n"
+            "• Tap any user on the map card to view their **full profile & online status**, check distance/ETA, or tap **📅 Book**!"
         )
-    elif any(w in q for w in ('escrow', 'safe', 'money', 'scam', 'refund', 'dispute', 'milestone')):
+    elif any(w in q for w in ('escrow', 'safe', 'money', 'scam', 'refund', 'dispute', 'milestone', 'fee')):
         answer = (
             "🔐 **How LocalFix Escrow Protects Both Clients & Artisans:**\n"
-            "• **For Clients**: Your payment stays safely locked in Escrow custody until the artisan completes the agreed repair milestone and you approve release.\n"
-            "• **For Artisans**: You can start work with confidence knowing the client's funds are already secured before you buy parts or travel to the site.\n"
-            "• Open the **Escrow** tab anytime to track active milestones, authorize release, or raise a dispute."
+            "• **For Clients**: Your payment stays safely locked in Escrow custody until the fixer completes the job and you inspect & approve release.\n"
+            "• **Transparent Fees**: Only **1% platform fee** on successful settlement, and **0% fee (100% refund)** if a job is cancelled.\n"
+            "• Open the **Escrow** tab anytime to track milestones, release payout, or open a dispute."
         )
-    elif any(w in q for w in ('call', 'voice', 'audio', 'video call', 'chat', 'delete message', 'voice note')):
+    elif any(w in q for w in ('call', 'audio', 'video call', 'chat', 'message', 'voice note', 'echo')):
         answer = (
             "📞 **Chat, Voice Notes, Images & Live 2-Way Calls:**\n"
-            "• **Send Photos & Voice Notes**: Inside any chat (including **Saved Messages** to yourself), tap the **Camera** icon for images or the **Mic** icon to record a voice note.\n"
-            "• **Delete a Message**: Long-press any message you sent and tap **Delete Message**.\n"
-            "• **Live Calls**: Tap the **Phone** or **Video** icon at the top of a chat to start an encrypted live WebRTC call anywhere in the world."
+            "• **Send Photos, Videos & Voice Notes**: Inside any chat, tap the **Camera**, **Video**, or **Mic** icon.\n"
+            "• **Delete a Message**: Long-press any message you sent and tap **Delete**.\n"
+            "• **Live Calls**: Tap the **Phone** or **Video** icon at the top of any chat for encrypted WebRTC calls with built-in echo cancellation, or tap the orange **Calendar** icon in the chat header to **Book** that artisan."
         )
     elif any(w in q for w in ('story', 'stories', 'status', 'eye', 'viewer', '24')):
         answer = (
             "✨ **24-Hour Work & Job Stories:**\n"
             "• Tap **Add 24h Story** at the top of Home Feed to share a repair photo, video clip, or availability status—it auto-expires after 24 hours.\n"
-            "• Open your story and tap the **Eye icon (👁 views)** to see the exact list of real users who viewed your story."
+            "• Open your story and tap the **Eye icon (👁 views)** to see the exact list of users who viewed it."
+        )
+    elif any(w in q for w in ('dark', 'light', 'theme', 'color', 'login', 'sign up', 'signup', 'google', 'account', 'back', 'menu', 'setting', 'language', 'currency')):
+        answer = (
+            "⚙️ **Account, Theme, Language & App Navigation:**\n"
+            "• **Dark / Light Mode**: Tap the **Moon / Sun** icon in the top bar or toggle it in **Menu → Profile & Settings**.\n"
+            "• **Sign Up / Log In**: LocalFix uses fast, passwordless **Google Sign-In** — choose **Customer** or **Fixer** and enter your profession.\n"
+            "• **Currency & Language**: Auto-detects from your GPS location, or change it anytime in **Profile & Settings**.\n"
+            "• **Back Button**: Pressing Back returns to your previous screen or Home tab (press twice on Home to exit)."
+        )
+    elif any(w in q for w in ('what is localfix', 'about localfix', 'how does', 'how to use', 'features', 'help', 'support', 'contact')):
+        answer = (
+            f"🔧 **Welcome to LocalFix** ({total_pros} registered fixers, {total_users} members, {total_posts} live fix posts)!\n\n"
+            "Here is everything you can do in the app:\n"
+            "• **🔍 Search & Book Fixers**: Search by trade/city or tap **Book** on any fixer's post, video, profile, or map card.\n"
+            "• **📍 Nearby & Worldwide Map**: Toggle between local nearby fixers and worldwide users with live GPS & status.\n"
+            "• **🔴 Live, 4-Player Joint Video & Voice Calls**: Host video/voice rooms by Fixer Group, invite online users, receive Fix Gifts, and withdraw coin earnings to Bank/Mobile Money/PayPal.\n"
+            "• **🔐 Escrow Protection**: Safe milestone payments (1% fee on release, 0% on refund).\n"
+            "• **🛠️ Marketplace & Watch**: Buy/sell/rent tools and watch/upload repair reels.\n\n"
+            "Ask me about any specific feature or repair problem!"
         )
     elif any(w in q for w in ('solar', 'inverter', 'electric', 'wiring', 'breaker', 'light', 'socket', 'power')):
         answer = (
