@@ -1,6 +1,8 @@
 from datetime import timedelta
 from decimal import Decimal
 import base64
+import hashlib
+import hmac
 import json
 import mimetypes
 import os
@@ -42,6 +44,8 @@ from .models import (
     LiveViewerPeer,
     MarketplaceListing,
     WithdrawalRequest,
+    CoinTopUp,
+    ServiceBooking,
 )
 from .serializers import (
     UserProfileSerializer,
@@ -2485,6 +2489,25 @@ def live_stream_interact_view(request, stream_id):
         gift_name = (request.data.get('gift_name') or 'Wrench').strip()
         gift_emoji = (request.data.get('gift_emoji') or '🔧').strip()
         coins = max(1, int(request.data.get('coins') or 10))
+
+        # Deduct coins from sender's LocalFix Wallet (prevents free-gift withdrawal abuse!)
+        if sender_email:
+            sender_prof = UserProfile.objects.filter(email__iexact=sender_email).first()
+            if sender_prof:
+                if (sender_prof.wallet_coins or 0) < coins:
+                    return Response(
+                        {
+                            'success': False,
+                            'insufficient_coins': True,
+                            'wallet_coins': int(sender_prof.wallet_coins or 0),
+                            'required_coins': coins,
+                            'error': f'Not enough coins ({sender_prof.wallet_coins or 0} available, need {coins}). Tap Buy Coins to top up!',
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                sender_prof.wallet_coins = max(0, (sender_prof.wallet_coins or 0) - coins)
+                sender_prof.wallet_balance_usd = (Decimal(sender_prof.wallet_coins) * Decimal('0.01')).quantize(Decimal('0.01'))
+                sender_prof.save(update_fields=['wallet_coins', 'wallet_balance_usd'])
         tier = (request.data.get('tier') or ('mega' if coins >= 10000 else ('epic' if coins >= 1000 else 'standard'))).strip()
         target = (request.data.get('target') or 'host').strip().lower()
         session.gift_coins += coins
@@ -2972,15 +2995,24 @@ def wallet_withdraw_view(request):
 
     payout_method = (request.data.get('payout_method') or 'bank_transfer').strip().lower()
     bank_name = (request.data.get('bank_name') or '').strip()[:120]
+    bank_code = (request.data.get('bank_code') or '').strip()[:32]
     account_number = (request.data.get('account_number') or '').strip()[:80]
     account_name = (request.data.get('account_name') or profile.name or '').strip()[:120]
+    pin = (request.data.get('pin') or '').strip()
+    if len(pin) != 4 or not pin.isdigit():
+        return Response({'success': False, 'error': 'Please enter a valid 4-digit Withdrawal PIN.'}, status=status.HTTP_400_BAD_REQUEST)
+    if profile.withdrawal_pin_hash:
+        if not check_password(pin, profile.withdrawal_pin_hash):
+            return Response({'success': False, 'error': 'Incorrect 4-digit Withdrawal PIN.'}, status=status.HTTP_403_FORBIDDEN)
+    else:
+        profile.withdrawal_pin_hash = make_password(pin)
     if not bank_name or not account_number:
         return Response({'success': False, 'error': 'Please provide your bank/wallet name and account number.'}, status=status.HTTP_400_BAD_REQUEST)
 
     amount_usd = (Decimal(amount_coins) * Decimal('0.01')).quantize(Decimal('0.01'))
     profile.wallet_coins = max(0, (profile.wallet_coins or 0) - amount_coins)
     profile.wallet_balance_usd = max(Decimal('0.00'), (profile.wallet_balance_usd or Decimal('0.00')) - amount_usd)
-    profile.save(update_fields=['wallet_coins', 'wallet_balance_usd'])
+    profile.save(update_fields=['wallet_coins', 'wallet_balance_usd', 'withdrawal_pin_hash'])
 
     req_obj = WithdrawalRequest.objects.create(
         user_email=email,
@@ -2989,6 +3021,7 @@ def wallet_withdraw_view(request):
         amount_usd=amount_usd,
         payout_method=payout_method,
         bank_name=bank_name,
+        bank_code=bank_code,
         account_number=account_number,
         account_name=account_name,
         status='pending',
@@ -3011,6 +3044,354 @@ def wallet_withdraw_view(request):
         'remaining_balance_usd': float(profile.wallet_balance_usd),
         'status': req_obj.status,
     }, status=status.HTTP_201_CREATED)
+
+
+# ---- COIN TOP-UP ("BUY COINS"), PAYSTACK BANKS, ACCOUNT RESOLVE & SIGNED WEBHOOK ----
+
+COIN_PACKS = {
+    500: Decimal('6.00'),
+    1500: Decimal('17.50'),
+    5000: Decimal('55.00'),
+    15000: Decimal('155.00'),
+}
+
+DEFAULT_BANKS = [
+    {'name': 'GTBank', 'code': '058'},
+    {'name': 'Access Bank', 'code': '044'},
+    {'name': 'Zenith Bank', 'code': '057'},
+    {'name': 'UBA', 'code': '033'},
+    {'name': 'First Bank of Nigeria', 'code': '011'},
+    {'name': 'OPay', 'code': '999992'},
+    {'name': 'PalmPay', 'code': '999991'},
+    {'name': 'Kuda Bank', 'code': '50211'},
+    {'name': 'Moniepoint MFB', 'code': '50515'},
+    {'name': 'Fidelity Bank', 'code': '070'},
+    {'name': 'Stanbic IBTC', 'code': '221'},
+    {'name': 'Sterling Bank', 'code': '232'},
+]
+
+
+def _credit_coin_topup(topup):
+    if topup.status == 'paid':
+        return
+    topup.status = 'paid'
+    topup.paid_at = timezone.now()
+    topup.save(update_fields=['status', 'paid_at'])
+    prof = UserProfile.objects.filter(email__iexact=topup.user_email).first()
+    if prof:
+        prof.wallet_coins = (prof.wallet_coins or 0) + topup.coins
+        prof.wallet_balance_usd = (Decimal(prof.wallet_coins) * Decimal('0.01')).quantize(Decimal('0.01'))
+        prof.save(update_fields=['wallet_coins', 'wallet_balance_usd'])
+    _push_notification(
+        recipient_email=topup.user_email,
+        actor_email='wallet@localfix.com',
+        actor_name='LocalFix Wallet',
+        notif_type='general',
+        title=f'🪙 +{topup.coins} Coins Credited!',
+        body=f'Your purchase of {topup.coins} LocalFix Coins is complete. Enjoy gifting & 4-Player PK battles!',
+        ref_id=topup.reference,
+    )
+
+
+@api_view(['POST'])
+def wallet_topup_init_view(request):
+    email = (request.data.get('email') or request.headers.get('X-User-Email') or '').strip().lower()
+    if not email:
+        return Response({'success': False, 'error': 'email is required.'}, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        coins = int(request.data.get('coins') or 500)
+    except (TypeError, ValueError):
+        coins = 500
+    amount_usd = COIN_PACKS.get(coins, (Decimal(coins) * Decimal('0.012')).quantize(Decimal('0.01')))
+    ref = f'LF-COIN-{secrets.token_hex(6).upper()}'
+    topup = CoinTopUp.objects.create(
+        user_email=email,
+        coins=coins,
+        amount_usd=amount_usd,
+        provider='paystack',
+        reference=ref,
+        status='pending',
+    )
+
+    paystack_key = os.environ.get('PAYSTACK_SECRET_KEY', '').strip()
+    if paystack_key:
+        try:
+            ngn_rate = Decimal(os.environ.get('USD_TO_NGN_RATE', '1550'))
+            amount_kobo = int((amount_usd * ngn_rate * 100).quantize(Decimal('1')))
+            payload = json.dumps({
+                'email': email,
+                'amount': amount_kobo,
+                'reference': ref,
+                'metadata': {'type': 'coin_topup', 'coins': coins, 'email': email},
+            }).encode('utf-8')
+            req = urllib.request.Request(
+                'https://api.paystack.co/transaction/initialize',
+                data=payload,
+                headers={
+                    'Authorization': f'Bearer {paystack_key}',
+                    'Content-Type': 'application/json',
+                },
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                pdata = json.loads(resp.read().decode('utf-8'))
+            if pdata.get('status') and pdata.get('data', {}).get('authorization_url'):
+                return Response({
+                    'success': True,
+                    'reference': ref,
+                    'coins': coins,
+                    'amount_usd': float(amount_usd),
+                    'checkout_url': pdata['data']['authorization_url'],
+                    'provider': 'paystack',
+                }, status=status.HTTP_201_CREATED)
+        except Exception as exc:
+            return Response({'success': False, 'error': f'Paystack init error: {exc}'}, status=status.HTTP_502_BAD_GATEWAY)
+
+    return Response({
+        'success': True,
+        'reference': topup.reference,
+        'coins': coins,
+        'amount_usd': float(amount_usd),
+        'checkout_url': '',
+        'paystack_configured': False,
+        'message': 'Paystack live key not configured yet on Render. Add PAYSTACK_SECRET_KEY in Render Environment Variables to enable live checkout.',
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['POST'])
+def wallet_topup_verify_view(request):
+    ref = (request.data.get('reference') or '').strip()
+    if not ref:
+        return Response({'success': False, 'error': 'reference is required.'}, status=status.HTTP_400_BAD_REQUEST)
+    topup = CoinTopUp.objects.filter(reference=ref).first()
+    if not topup:
+        return Response({'success': False, 'error': 'Top-up reference not found.'}, status=status.HTTP_404_NOT_FOUND)
+    if topup.status == 'paid':
+        prof = UserProfile.objects.filter(email__iexact=topup.user_email).first()
+        return Response({'success': True, 'status': 'paid', 'wallet_coins': int(prof.wallet_coins or 0) if prof else topup.coins})
+
+    paystack_key = os.environ.get('PAYSTACK_SECRET_KEY', '').strip()
+    if not paystack_key:
+        return Response({'success': False, 'error': 'PAYSTACK_SECRET_KEY not configured on server yet.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        req = urllib.request.Request(
+            f'https://api.paystack.co/transaction/verify/{urllib.parse.quote(ref)}',
+            headers={'Authorization': f'Bearer {paystack_key}'},
+            method='GET',
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            pdata = json.loads(resp.read().decode('utf-8'))
+        if pdata.get('status') and pdata.get('data', {}).get('status') == 'success':
+            _credit_coin_topup(topup)
+            prof = UserProfile.objects.filter(email__iexact=topup.user_email).first()
+            return Response({
+                'success': True,
+                'status': 'paid',
+                'coins_added': topup.coins,
+                'wallet_coins': int(prof.wallet_coins or 0) if prof else topup.coins,
+            })
+        return Response({'success': False, 'error': 'Payment not completed yet on Paystack.'}, status=status.HTTP_400_BAD_REQUEST)
+    except Exception as exc:
+        return Response({'success': False, 'error': f'Verification error: {exc}'}, status=status.HTTP_502_BAD_GATEWAY)
+
+
+@api_view(['GET'])
+def paystack_banks_view(request):
+    paystack_key = os.environ.get('PAYSTACK_SECRET_KEY', '').strip()
+    if paystack_key:
+        try:
+            req = urllib.request.Request(
+                'https://api.paystack.co/bank?country=nigeria&perPage=100',
+                headers={'Authorization': f'Bearer {paystack_key}'},
+                method='GET',
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                pdata = json.loads(resp.read().decode('utf-8'))
+            if pdata.get('status') and isinstance(pdata.get('data'), list):
+                banks = [{'name': b.get('name', ''), 'code': b.get('code', '')} for b in pdata['data'] if b.get('name') and b.get('code')]
+                return Response({'success': True, 'banks': banks, 'source': 'paystack'})
+        except Exception:
+            pass
+    return Response({'success': True, 'banks': DEFAULT_BANKS, 'source': 'default'})
+
+
+@api_view(['POST'])
+def paystack_resolve_account_view(request):
+    account_number = (request.data.get('account_number') or '').strip()
+    bank_code = (request.data.get('bank_code') or '').strip()
+    if len(account_number) < 10 or not bank_code:
+        return Response({'success': False, 'error': 'Enter a 10-digit account number and select a bank.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    paystack_key = os.environ.get('PAYSTACK_SECRET_KEY', '').strip()
+    if not paystack_key:
+        return Response({
+            'success': False,
+            'paystack_configured': False,
+            'error': 'Auto account-name lookup activates as soon as PAYSTACK_SECRET_KEY is added on Render. You can still type your account name manually.',
+        }, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        url = f'https://api.paystack.co/bank/resolve?account_number={urllib.parse.quote(account_number)}&bank_code={urllib.parse.quote(bank_code)}'
+        req = urllib.request.Request(url, headers={'Authorization': f'Bearer {paystack_key}'}, method='GET')
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            pdata = json.loads(resp.read().decode('utf-8'))
+        if pdata.get('status') and pdata.get('data', {}).get('account_name'):
+            return Response({
+                'success': True,
+                'account_name': pdata['data']['account_name'],
+                'account_number': pdata['data'].get('account_number', account_number),
+            })
+        return Response({'success': False, 'error': pdata.get('message') or 'Could not resolve account name.'}, status=status.HTTP_400_BAD_REQUEST)
+    except Exception as exc:
+        return Response({'success': False, 'error': f'Account lookup failed: {exc}'}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(['POST'])
+def paystack_webhook_view(request):
+    """Real HMAC-SHA512 signed Paystack Webhook for automatic Coin Top-Ups, Verification Badges & Escrow funding."""
+    paystack_key = os.environ.get('PAYSTACK_SECRET_KEY', '').strip()
+    signature = (request.headers.get('X-Paystack-Signature') or '').strip()
+    raw_body = request.body or b''
+    if paystack_key:
+        expected = hmac.new(paystack_key.encode('utf-8'), raw_body, hashlib.sha512).hexdigest()
+        if not hmac.compare_digest(expected, signature):
+            return Response({'success': False, 'error': 'Invalid Paystack signature.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    event = (request.data.get('event') or '').strip()
+    data = request.data.get('data') or {}
+    ref = (data.get('reference') or '').strip()
+    if event == 'charge.success' and ref:
+        # 1. Coin Top-Up
+        topup = CoinTopUp.objects.filter(reference=ref).first()
+        if topup:
+            _credit_coin_topup(topup)
+        # 2. Verification Badge Subscription
+        tx = PaymentTransaction.objects.filter(reference=ref).first()
+        if tx and tx.status != 'paid':
+            tx.status = 'paid'
+            tx.verified_at = timezone.now()
+            tx.save(update_fields=['status', 'verified_at'])
+            days = 365 if tx.plan == 'yearly' else (30 if tx.plan == 'monthly' else 7)
+            prof = UserProfile.objects.filter(email__iexact=tx.user_email).first()
+            if prof:
+                prof.verified_plan = tx.plan
+                prof.verified_until = timezone.now() + timedelta(days=days)
+                prof.save(update_fields=['verified_plan', 'verified_until'])
+        # 3. Escrow Booking Funding
+        booking = ServiceBooking.objects.filter(booking_code=ref).first()
+        if booking and booking.status in ('requested', 'accepted'):
+            booking.status = 'escrow_funded'
+            booking.save(update_fields=['status'])
+
+    return Response({'received': True})
+
+
+# ---- TRACKED SERVICE BOOKINGS & 5-STAR ARTISAN REVIEWS ----
+
+def _serialize_booking(b):
+    return {
+        'id': b.id,
+        'booking_code': b.booking_code,
+        'customer_email': b.customer_email,
+        'customer_name': b.customer_name,
+        'artisan_email': b.artisan_email,
+        'artisan_name': b.artisan_name,
+        'artisan_trade': b.artisan_trade,
+        'service_description': b.service_description,
+        'location': b.location,
+        'schedule_slot': b.schedule_slot,
+        'budget_usd': float(b.budget_usd),
+        'status': b.status,
+        'rating': b.rating,
+        'review_text': b.review_text,
+        'created_at': b.created_at.isoformat(),
+    }
+
+
+@api_view(['GET', 'POST'])
+def bookings_list_create_view(request):
+    if request.method == 'GET':
+        email = (request.query_params.get('email') or request.headers.get('X-User-Email') or '').strip().lower()
+        qs = ServiceBooking.objects.all()
+        if email:
+            qs = qs.filter(Q(customer_email__iexact=email) | Q(artisan_email__iexact=email))
+        items = [_serialize_booking(b) for b in qs[:50]]
+        return Response({'success': True, 'count': len(items), 'bookings': items})
+
+    customer_email = (request.data.get('customer_email') or request.headers.get('X-User-Email') or '').strip().lower()
+    customer_name = (request.data.get('customer_name') or 'Customer').strip()
+    artisan_email = (request.data.get('artisan_email') or '').strip().lower()
+    artisan_name = (request.data.get('artisan_name') or 'Artisan').strip()
+    artisan_trade = (request.data.get('artisan_trade') or 'Verified Fixer').strip()
+    desc = (request.data.get('service_description') or '').strip()
+    location = (request.data.get('location') or 'Global').strip()
+    schedule_slot = (request.data.get('schedule_slot') or 'Today (Express)').strip()
+    try:
+        budget_usd = Decimal(str(request.data.get('budget_usd') or '0'))
+    except Exception:
+        budget_usd = Decimal('0.00')
+
+    if not customer_email or not artisan_email or not desc:
+        return Response({'success': False, 'error': 'customer_email, artisan_email, and service_description are required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    code = f'LF-BK-{secrets.token_hex(3).upper()}'
+    booking = ServiceBooking.objects.create(
+        booking_code=code,
+        customer_email=customer_email,
+        customer_name=customer_name,
+        artisan_email=artisan_email,
+        artisan_name=artisan_name,
+        artisan_trade=artisan_trade,
+        service_description=desc,
+        location=location,
+        schedule_slot=schedule_slot,
+        budget_usd=budget_usd,
+        status='requested',
+    )
+    _push_notification(
+        recipient_email=artisan_email,
+        actor_email=customer_email,
+        actor_name=customer_name,
+        notif_type='booking',
+        title=f'📅 New Booking Request ({code})',
+        body=f'{customer_name} booked you for "{desc[:80]}" ({schedule_slot}, ${float(budget_usd):.2f}).',
+        ref_id=code,
+    )
+    return Response({'success': True, 'booking': _serialize_booking(booking)}, status=status.HTTP_201_CREATED)
+
+
+@api_view(['POST'])
+def booking_action_view(request, booking_id):
+    booking = ServiceBooking.objects.filter(id=booking_id).first()
+    if not booking:
+        return Response({'success': False, 'error': 'Booking not found.'}, status=status.HTTP_404_NOT_FOUND)
+    action = (request.data.get('action') or '').strip().lower()
+    if action == 'accept':
+        booking.status = 'accepted'
+        booking.save(update_fields=['status'])
+    elif action == 'fund_escrow':
+        booking.status = 'escrow_funded'
+        booking.save(update_fields=['status'])
+    elif action == 'complete':
+        booking.status = 'completed'
+        booking.save(update_fields=['status'])
+    elif action == 'cancel':
+        booking.status = 'cancelled'
+        booking.save(update_fields=['status'])
+    elif action == 'review':
+        try:
+            rating = max(1, min(5, int(request.data.get('rating') or 5)))
+        except (TypeError, ValueError):
+            rating = 5
+        booking.rating = rating
+        booking.review_text = (request.data.get('review_text') or '').strip()[:400]
+        booking.status = 'completed'
+        booking.save(update_fields=['rating', 'review_text', 'status'])
+    else:
+        return Response({'success': False, 'error': 'Invalid action.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    return Response({'success': True, 'booking': _serialize_booking(booking)})
 
 
 # ---- REAL MARKETPLACE (BUY, SELL & RENT + VERIFIED SELLER PRIORITY) ----

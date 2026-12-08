@@ -42,6 +42,7 @@ class UserProfile(models.Model):
     lock_reason = models.TextField(blank=True, default='')
     wallet_coins = models.PositiveIntegerField(default=0)
     wallet_balance_usd = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    withdrawal_pin_hash = models.CharField(max_length=256, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True, null=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -360,10 +361,46 @@ class WithdrawalRequest(models.Model):
     amount_usd = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     payout_method = models.CharField(max_length=32, default='bank_transfer')  # bank_transfer, mobile_money, paypal
     bank_name = models.CharField(max_length=120, blank=True, default='')
+    bank_code = models.CharField(max_length=32, blank=True, default='')
     account_number = models.CharField(max_length=80, blank=True, default='')
     account_name = models.CharField(max_length=120, blank=True, default='')
     status = models.CharField(max_length=24, default='pending')  # pending, processing, completed, rejected
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+
+class CoinTopUp(models.Model):
+    user_email = models.EmailField(db_index=True)
+    coins = models.PositiveIntegerField(default=500)
+    amount_usd = models.DecimalField(max_digits=10, decimal_places=2, default=5)
+    provider = models.CharField(max_length=24, default='paystack')
+    reference = models.CharField(max_length=120, unique=True, db_index=True)
+    status = models.CharField(max_length=24, default='pending')  # pending, paid, failed
+    created_at = models.DateTimeField(auto_now_add=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+
+class ServiceBooking(models.Model):
+    booking_code = models.CharField(max_length=32, unique=True, db_index=True)
+    customer_email = models.EmailField(db_index=True)
+    customer_name = models.CharField(max_length=120, default='Customer')
+    artisan_email = models.EmailField(db_index=True)
+    artisan_name = models.CharField(max_length=120, default='Artisan')
+    artisan_trade = models.CharField(max_length=120, blank=True, default='Verified Fixer')
+    service_description = models.TextField()
+    location = models.CharField(max_length=180, blank=True, default='Global')
+    schedule_slot = models.CharField(max_length=60, default='Today (Express)')
+    budget_usd = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    status = models.CharField(max_length=24, default='requested')  # requested, accepted, escrow_funded, completed, cancelled
+    rating = models.PositiveSmallIntegerField(null=True, blank=True)
+    review_text = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ['-created_at']

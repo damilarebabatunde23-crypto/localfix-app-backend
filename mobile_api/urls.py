@@ -66,4 +66,11 @@ urlpatterns = [
     path('escrow/', views.escrow_summary_view, name='mobile-escrow'),
     path('wallet/', views.wallet_summary_view, name='mobile-wallet'),
     path('wallet/withdraw/', views.wallet_withdraw_view, name='mobile-wallet-withdraw'),
+    path('wallet/topup/init/', views.wallet_topup_init_view, name='mobile-wallet-topup-init'),
+    path('wallet/topup/verify/', views.wallet_topup_verify_view, name='mobile-wallet-topup-verify'),
+    path('paystack/banks/', views.paystack_banks_view, name='mobile-paystack-banks'),
+    path('paystack/resolve-account/', views.paystack_resolve_account_view, name='mobile-paystack-resolve'),
+    path('paystack/webhook/', views.paystack_webhook_view, name='mobile-paystack-webhook'),
+    path('bookings/', views.bookings_list_create_view, name='mobile-bookings'),
+    path('bookings/<int:booking_id>/action/', views.booking_action_view, name='mobile-booking-action'),
 ]
