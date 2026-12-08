@@ -3114,15 +3114,54 @@ def wallet_topup_init_view(request):
     )
 
     paystack_key = os.environ.get('PAYSTACK_SECRET_KEY', '').strip()
+    req_currency = (request.data.get('currency') or 'NGN').strip().upper()
+    currency_rates = {
+        'USD': Decimal('1'),
+        'NGN': Decimal(os.environ.get('USD_TO_NGN_RATE', '1550')),
+        'GHS': Decimal('15.5'),
+        'KES': Decimal('130'),
+        'ZAR': Decimal('18.5'),
+        'XOF': Decimal('605'),
+        'GBP': Decimal('0.79'),
+        'EUR': Decimal('0.92'),
+        'CAD': Decimal('1.38'),
+        'AUD': Decimal('1.53'),
+        'AED': Decimal('3.67'),
+        'INR': Decimal('84'),
+        'UGX': Decimal('3700'),
+        'TZS': Decimal('2650'),
+        'RWF': Decimal('1350'),
+        'EGP': Decimal('49'),
+        'BRL': Decimal('5.7'),
+    }
+    try:
+        custom_local = request.data.get('amount_local')
+        local_amount = Decimal(str(custom_local)).quantize(Decimal('0.01')) if custom_local else (
+            amount_usd * currency_rates.get(req_currency, Decimal('1'))
+        ).quantize(Decimal('0.01'))
+    except Exception:
+        local_amount = (amount_usd * currency_rates.get(req_currency, Decimal('1'))).quantize(Decimal('0.01'))
+
+    # Paystack natively settles in NGN, GHS, ZAR, KES, USD, XOF
+    paystack_supported = {'NGN', 'GHS', 'ZAR', 'KES', 'USD', 'XOF'}
+    charge_currency = req_currency if req_currency in paystack_supported else 'USD'
+    charge_amount = local_amount if charge_currency == req_currency else amount_usd
+
     if paystack_key:
         try:
-            ngn_rate = Decimal(os.environ.get('USD_TO_NGN_RATE', '1550'))
-            amount_kobo = int((amount_usd * ngn_rate * 100).quantize(Decimal('1')))
+            amount_minor = int((charge_amount * 100).quantize(Decimal('1')))
             payload = json.dumps({
                 'email': email,
-                'amount': amount_kobo,
+                'amount': amount_minor,
+                'currency': charge_currency,
                 'reference': ref,
-                'metadata': {'type': 'coin_topup', 'coins': coins, 'email': email},
+                'metadata': {
+                    'type': 'coin_topup',
+                    'coins': coins,
+                    'email': email,
+                    'display_currency': req_currency,
+                    'display_amount': float(local_amount),
+                },
             }).encode('utf-8')
             req = urllib.request.Request(
                 'https://api.paystack.co/transaction/initialize',
@@ -3141,6 +3180,9 @@ def wallet_topup_init_view(request):
                     'reference': ref,
                     'coins': coins,
                     'amount_usd': float(amount_usd),
+                    'currency': req_currency,
+                    'amount_local': float(local_amount),
+                    'charge_currency': charge_currency,
                     'checkout_url': pdata['data']['authorization_url'],
                     'provider': 'paystack',
                 }, status=status.HTTP_201_CREATED)
@@ -3152,9 +3194,12 @@ def wallet_topup_init_view(request):
         'reference': topup.reference,
         'coins': coins,
         'amount_usd': float(amount_usd),
+        'currency': req_currency,
+        'amount_local': float(local_amount),
+        'charge_currency': charge_currency,
         'checkout_url': '',
         'paystack_configured': False,
-        'message': 'Paystack live key not configured yet on Render. Add PAYSTACK_SECRET_KEY in Render Environment Variables to enable live checkout.',
+        'message': f'Top-up initialized for {req_currency} {local_amount}. Add PAYSTACK_SECRET_KEY in Render Environment Variables to enable live checkout.',
     }, status=status.HTTP_201_CREATED)
 
 
