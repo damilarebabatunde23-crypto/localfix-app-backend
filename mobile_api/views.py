@@ -3680,13 +3680,12 @@ def localfix_ai_ask_view(request):
             "• Fill in what needs to be fixed, your location, preferred time (**Today Express / Tomorrow / Weekend**), and your proposed budget.\n"
             "• Tap **Confirm & Send Booking Request** — it sends your booking directly to the fixer in Messenger with **Escrow Protection** ready!"
         )
-    elif any(w in q for w in ('withdraw', 'wallet', 'coin', 'payout', 'game', 'win', 'earn', 'cash out', 'bank', 'paypal', 'mobile money')):
+    elif any(w in q for w in ('withdraw', 'wallet', 'coin', 'payout', 'game', 'win', 'earn', 'cash out', 'bank', 'paypal', 'mobile money', 'topup', 'top up', 'buy coin', 'pin')):
         answer = (
-            "💸 **Live Game Winnings, Coins Wallet & How to Withdraw:**\n"
-            "• Whenever you receive **Fix Gifts** on Live or win points in a **4-Player PK Game**, coins are automatically credited to your **LocalFix Wallet** (**100 coins = $1.00 USD**).\n"
-            "• **How to Withdraw:** Tap the **🪙 Coins** pill at the top of the Live screen to open your **Live Winnings & Withdraw Wallet**.\n"
-            "• Choose **Bank Transfer**, **Mobile Money** (OPay / PalmPay / M-Pesa), or **PayPal**, enter your bank/account details and coin amount (**minimum 500 coins / $5.00**), and tap **Withdraw**.\n"
-            "• Your payout request is recorded immediately and you'll receive a confirmation notification."
+            f"💸 **Buy Coins, Live Winnings & Bank Withdrawals ({currency}):**\n"
+            "• **Buy Coins in Any Country's Currency**: Open **Live** and tap **Buy Coins 🪙**. Prices automatically match your current country (Nigeria ₦ NGN, UK £ GBP, Germany/EU € EUR, USA $ USD, Ghana GH₵, Kenya KSh, South Africa R, etc.) — tap the country flag pill at the top anytime to switch countries or tap **Auto GPS**!\n"
+            "• **Earn Coins**: Every Fix Gift you receive on Live and every 4-player PK game win adds coins straight to your LocalFix Wallet (**100 coins = $1.00 USD** equivalent).\n"
+            "• **Withdraw with 4-Digit PIN**: Tap the **🪙 Coins** pill in Live → choose **Bank Transfer** (pick your Paystack-verified bank & tap **Verify** to auto-fill your account name), **Mobile Money** (OPay/PalmPay/M-Pesa), or **PayPal** → enter your **4-Digit Withdrawal Security PIN** (min **500 coins**) and submit!"
         )
     elif any(w in q for w in ('live', 'stream', '4 player', 'multiplayer', 'pk', 'battle', 'voice group', 'voice call', 'joint video', 'mute', 'fixer group', 'gift', 'invite')):
         answer = (
