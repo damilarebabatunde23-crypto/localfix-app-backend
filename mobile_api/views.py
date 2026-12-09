@@ -1238,8 +1238,18 @@ def feed_likes_list_view(request, post_id):
     post = FeedPost.objects.filter(id=post_id).first()
     if not post:
         return Response({'success': False, 'error': 'Post not found.'}, status=status.HTTP_404_NOT_FOUND)
-    likes_qs = PostLike.objects.filter(post=post).order_by('-created_at')
+    likes_qs = list(PostLike.objects.filter(post=post).order_by('-created_at'))
     emails = [l.user_email.lower() for l in likes_qs if l.user_email]
+    seen_emails = set(emails)
+    if post.video_url:
+        matching_reels = VideoReel.objects.filter(video_url=post.video_url)
+        if matching_reels.exists():
+            for rlk in ReelLike.objects.filter(reel__in=matching_reels).order_by('-created_at'):
+                rem = (rlk.user_email or '').lower()
+                if rem and rem not in seen_emails:
+                    seen_emails.add(rem)
+                    emails.append(rem)
+                    likes_qs.append(rlk)
     profiles = {p.email.lower(): p for p in UserProfile.objects.filter(email__in=emails)}
     likers = []
     for lk in likes_qs:
@@ -1291,8 +1301,28 @@ def feed_comments_view(request, post_id):
         return Response({'success': False, 'error': 'Post not found.'}, status=status.HTTP_404_NOT_FOUND)
 
     if request.method == 'GET':
-        comments = PostComment.objects.filter(post=post)
-        return Response({'success': True, 'comments': PostCommentSerializer(comments, many=True).data})
+        post_comments = list(PostCommentSerializer(PostComment.objects.filter(post=post), many=True).data)
+        # Also merge any comments left on the synced Watch VideoReel so past videos on profiles show ALL comments!
+        if post.video_url:
+            matching_reels = VideoReel.objects.filter(video_url=post.video_url)
+            if matching_reels.exists():
+                seen = {(c.get('author_email', '').lower(), c.get('text', '').strip()) for c in post_comments}
+                for rc in ReelComment.objects.filter(reel__in=matching_reels).order_by('created_at'):
+                    key = ((rc.author_email or '').lower(), (rc.text or '').strip())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    post_comments.append({
+                        'id': rc.id,
+                        'post': post.id,
+                        'parent': None,
+                        'author_name': rc.author_name,
+                        'author_email': rc.author_email,
+                        'author_avatar': rc.author_avatar,
+                        'text': rc.text,
+                        'created_at': rc.created_at.isoformat() if rc.created_at else '',
+                    })
+        return Response({'success': True, 'comments': post_comments})
 
     text = (request.data.get('text') or '').strip()
     if not text:
@@ -3386,7 +3416,21 @@ def paystack_webhook_view(request):
 
 # ---- TRACKED SERVICE BOOKINGS & 5-STAR ARTISAN REVIEWS ----
 
+def _get_platform_fee_percent():
+    try:
+        val = Decimal(os.environ.get('PLATFORM_FEE_PERCENT', '5.0').strip())
+        if Decimal('0') <= val <= Decimal('50'):
+            return val
+    except Exception:
+        pass
+    return Decimal('5.0')
+
+
 def _serialize_booking(b):
+    fee_pct = _get_platform_fee_percent()
+    budget = Decimal(b.budget_usd or 0)
+    fee_usd = (budget * fee_pct / Decimal('100')).quantize(Decimal('0.01'))
+    net_usd = (budget - fee_usd).quantize(Decimal('0.01'))
     return {
         'id': b.id,
         'booking_code': b.booking_code,
@@ -3398,7 +3442,10 @@ def _serialize_booking(b):
         'service_description': b.service_description,
         'location': b.location,
         'schedule_slot': b.schedule_slot,
-        'budget_usd': float(b.budget_usd),
+        'budget_usd': float(budget),
+        'platform_fee_percent': float(fee_pct),
+        'platform_fee_usd': float(fee_usd),
+        'artisan_payout_usd': float(net_usd),
         'status': b.status,
         'rating': b.rating,
         'review_text': b.review_text,
@@ -3471,8 +3518,28 @@ def booking_action_view(request, booking_id):
         booking.status = 'escrow_funded'
         booking.save(update_fields=['status'])
     elif action == 'complete':
+        was_completed = (booking.status == 'completed')
         booking.status = 'completed'
         booking.save(update_fields=['status'])
+        if not was_completed and booking.artisan_email and Decimal(booking.budget_usd or 0) > 0:
+            fee_pct = _get_platform_fee_percent()
+            budget = Decimal(booking.budget_usd or 0)
+            fee_usd = (budget * fee_pct / Decimal('100')).quantize(Decimal('0.01'))
+            net_usd = (budget - fee_usd).quantize(Decimal('0.01'))
+            net_coins = int((net_usd * Decimal('100')).quantize(Decimal('1')))
+            artisan_prof = UserProfile.objects.filter(email__iexact=booking.artisan_email).first()
+            if artisan_prof and net_coins > 0:
+                artisan_prof.wallet_coins = int(artisan_prof.wallet_coins or 0) + net_coins
+                artisan_prof.save(update_fields=['wallet_coins'])
+                _push_notification(
+                    recipient_email=booking.artisan_email,
+                    actor_email=booking.customer_email,
+                    actor_name=booking.customer_name,
+                    notif_type='booking',
+                    title=f'💰 Escrow Released ({booking.booking_code})',
+                    body=f'Job ${float(budget):.2f} minus {float(fee_pct):.1f}% LocalFix fee (${float(fee_usd):.2f}) = ${float(net_usd):.2f} credited to your Wallet!',
+                    ref_id=booking.booking_code,
+                )
     elif action == 'cancel':
         booking.status = 'cancelled'
         booking.save(update_fields=['status'])
