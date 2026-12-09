@@ -44,14 +44,41 @@ class UserProfileAdmin(admin.ModelAdmin):
         'role_pill',
         'city',
         'verified_status',
+        'kyc_badge',
         'moderation_status',
-        'auth_provider',
-        'location_updated_at',
+        'wallet_coins',
+        'referral_code',
     )
-    list_filter = ('role', 'is_company_verified', 'verified_plan', 'auth_provider', 'country_code')
-    search_fields = ('name', 'email', 'handle', 'trade', 'city', 'exact_address', 'phone')
+    list_filter = ('role', 'kyc_status', 'is_company_verified', 'verified_plan', 'auth_provider', 'country_code')
+    search_fields = ('name', 'email', 'handle', 'trade', 'city', 'exact_address', 'phone', 'referral_code', 'kyc_id_number')
     readonly_fields = ('created_at', 'updated_at', 'location_updated_at')
-    actions = ('grant_company_verified', 'revoke_verified_badge', 'unlock_accounts')
+    actions = ('approve_kyc_verification', 'reject_kyc_verification', 'grant_company_verified', 'revoke_verified_badge', 'unlock_accounts')
+
+    @admin.display(description='KYC Review')
+    def kyc_badge(self, obj):
+        st = (obj.kyc_status or 'unverified').lower()
+        if st == 'approved':
+            return mark_safe('<span style="color:#10B981;font-weight:800;">✔ KYC Approved</span>')
+        if st == 'pending':
+            return format_html(
+                '<span style="color:#F58220;font-weight:800;">⏳ Pending ({})</span>',
+                obj.kyc_id_type or 'ID',
+            )
+        if st == 'rejected':
+            return mark_safe('<span style="color:#EF4444;font-weight:700;">✖ Rejected</span>')
+        return mark_safe('<span style="opacity:0.55;">—</span>')
+
+    @admin.action(description='✔ Approve KYC & Grant 30-Day Verified Badge')
+    def approve_kyc_verification(self, request, queryset):
+        from datetime import timedelta
+        until = timezone.now() + timedelta(days=30)
+        updated = queryset.update(kyc_status='approved', verified_plan='kyc_verified', verified_until=until)
+        self.message_user(request, f'Approved KYC and granted Verified Badge to {updated} user(s).')
+
+    @admin.action(description='✖ Reject KYC Submission')
+    def reject_kyc_verification(self, request, queryset):
+        updated = queryset.update(kyc_status='rejected')
+        self.message_user(request, f'Marked KYC as rejected for {updated} user(s).')
 
     @admin.display(description='Role', ordering='role')
     def role_pill(self, obj):

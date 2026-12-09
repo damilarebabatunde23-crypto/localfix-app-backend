@@ -3558,6 +3558,153 @@ def booking_action_view(request, booking_id):
     return Response({'success': True, 'booking': _serialize_booking(booking)})
 
 
+@api_view(['GET'])
+def booking_receipt_view(request, booking_id):
+    """Generates an official printable LocalFix Escrow Receipt (HTML or JSON)."""
+    from django.http import HttpResponse
+    booking = ServiceBooking.objects.filter(id=booking_id).first()
+    if not booking:
+        return Response({'success': False, 'error': 'Booking not found.'}, status=status.HTTP_404_NOT_FOUND)
+    data = _serialize_booking(booking)
+    if (request.query_params.get('format') or '').lower() == 'json':
+        return Response({'success': True, 'receipt': data})
+
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>LocalFix Escrow Receipt #{data['booking_code']}</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background:#12161F; color:#F4F6FA; margin:0; padding:24px; }}
+    .card {{ max-width:620px; margin:0 auto; background:#1B212E; border:1px solid #2D3648; border-radius:20px; overflow:hidden; box-shadow:0 20px 50px rgba(0,0,0,0.45); }}
+    .hdr {{ background:linear-gradient(135deg,#1580D8,#0D47A1); padding:22px 24px; border-bottom:3px solid #F58220; display:flex; justify-content:space-between; align-items:center; }}
+    .hdr h1 {{ margin:0; font-size:20px; font-weight:900; }}
+    .hdr span {{ background:#F58220; color:#fff; padding:4px 10px; border-radius:999px; font-size:11px; font-weight:800; text-transform:uppercase; }}
+    .body {{ padding:24px; }}
+    .row {{ display:flex; justify-content:space-between; padding:10px 0; border-bottom:1px solid #2D3648; font-size:14px; }}
+    .row strong {{ color:#FFFFFF; }}
+    .muted {{ color:#94A3B8; }}
+    .total {{ background:#242B3A; border-radius:14px; padding:14px 16px; margin-top:16px; }}
+    .btn {{ display:inline-block; margin-top:18px; background:#1580D8; color:#fff; border:none; padding:11px 20px; border-radius:12px; font-weight:800; cursor:pointer; font-size:14px; }}
+    @media print {{ body {{ background:#fff; color:#111; padding:0; }} .card {{ box-shadow:none; border:1px solid #ccc; background:#fff; color:#111; }} .row strong {{ color:#111; }} .btn {{ display:none; }} }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="hdr">
+      <div>
+        <h1>LocalFix Escrow Receipt</h1>
+        <div style="font-size:12px;opacity:.85;margin-top:3px;">Ref: {data['booking_code']} · {data['created_at'][:10]}</div>
+      </div>
+      <span>{data['status'].replace('_',' ')}</span>
+    </div>
+    <div class="body">
+      <div class="row"><span class="muted">Client</span><strong>{data['customer_name']} ({data['customer_email']})</strong></div>
+      <div class="row"><span class="muted">Artisan / Fixer</span><strong>{data['artisan_name']} · {data['artisan_trade']}</strong></div>
+      <div class="row"><span class="muted">Service</span><strong>{data['service_description']}</strong></div>
+      <div class="row"><span class="muted">Location & Slot</span><strong>{data['location']} · {data['schedule_slot']}</strong></div>
+      <div class="total">
+        <div class="row" style="border:none;padding:4px 0;"><span class="muted">Gross Job Amount</span><strong>${data['budget_usd']:.2f} USD</strong></div>
+        <div class="row" style="border:none;padding:4px 0;"><span class="muted">LocalFix Escrow Fee ({data['platform_fee_percent']:.1f}%)</span><strong>-${data['platform_fee_usd']:.2f} USD</strong></div>
+        <div class="row" style="border:none;padding:6px 0 0;font-size:16px;"><span style="color:#38BDF8;font-weight:800;">Artisan Net Payout</span><strong style="color:#10B981;">${data['artisan_payout_usd']:.2f} USD</strong></div>
+      </div>
+      <button class="btn" onclick="window.print()">Print / Save as PDF</button>
+    </div>
+  </div>
+</body>
+</html>"""
+    return HttpResponse(html, content_type='text/html; charset=utf-8')
+
+
+@api_view(['GET', 'POST'])
+def referrals_view(request):
+    """Invite & Earn Coins: GET returns unique referral code & stats; POST applies a friend's code (+200 coins each)."""
+    email = (
+        request.query_params.get('email')
+        or request.data.get('email')
+        or request.headers.get('X-User-Email')
+        or ''
+    ).strip().lower()
+    if not email:
+        return Response({'success': False, 'error': 'email is required.'}, status=status.HTTP_400_BAD_REQUEST)
+    prof = UserProfile.objects.filter(email__iexact=email).first()
+    if not prof:
+        return Response({'success': False, 'error': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    if not prof.referral_code:
+        prof.referral_code = f'LF-{secrets.token_hex(3).upper()}'
+        prof.save(update_fields=['referral_code'])
+
+    if request.method == 'GET':
+        invited_count = UserProfile.objects.filter(referred_by__iexact=prof.email).count()
+        return Response({
+            'success': True,
+            'referral_code': prof.referral_code,
+            'referred_by': prof.referred_by,
+            'invited_count': invited_count,
+            'referral_bonus_coins': int(prof.referral_bonus_coins or 0),
+            'wallet_coins': int(prof.wallet_coins or 0),
+            'reward_per_invite': 200,
+        })
+
+    code = (request.data.get('code') or '').strip().upper()
+    if not code:
+        return Response({'success': False, 'error': 'Please enter a referral code.'}, status=status.HTTP_400_BAD_REQUEST)
+    if prof.referred_by:
+        return Response({'success': False, 'error': 'You have already claimed a referral bonus.'}, status=status.HTTP_400_BAD_REQUEST)
+    if code == prof.referral_code:
+        return Response({'success': False, 'error': 'You cannot use your own referral code.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    inviter = UserProfile.objects.filter(referral_code__iexact=code).first()
+    if not inviter:
+        return Response({'success': False, 'error': 'Referral code not found. Double-check the code and try again.'}, status=status.HTTP_404_NOT_FOUND)
+
+    bonus = 200
+    prof.referred_by = inviter.email
+    prof.wallet_coins = int(prof.wallet_coins or 0) + bonus
+    prof.referral_bonus_coins = int(prof.referral_bonus_coins or 0) + bonus
+    prof.save(update_fields=['referred_by', 'wallet_coins', 'referral_bonus_coins'])
+
+    inviter.wallet_coins = int(inviter.wallet_coins or 0) + bonus
+    inviter.referral_bonus_coins = int(inviter.referral_bonus_coins or 0) + bonus
+    inviter.save(update_fields=['wallet_coins', 'referral_bonus_coins'])
+
+    _push_notification(
+        recipient_email=inviter.email,
+        actor_email=prof.email,
+        actor_name=prof.name,
+        notif_type='general',
+        title='🎁 Referral Bonus Credited (+200 Coins)!',
+        body=f'{prof.name} joined LocalFix using your code {code}. You earned +200 bonus coins!',
+    )
+    return Response({
+        'success': True,
+        'bonus_coins': bonus,
+        'wallet_coins': prof.wallet_coins,
+        'message': f'🎉 Success! You and {inviter.name} both received +200 LocalFix Coins!',
+    })
+
+
+@api_view(['POST'])
+def kyc_submit_view(request):
+    """Artisan / User KYC ID Verification submission for 1-click Admin approval."""
+    email = (request.data.get('email') or request.headers.get('X-User-Email') or '').strip().lower()
+    if not email:
+        return Response({'success': False, 'error': 'email is required.'}, status=status.HTTP_400_BAD_REQUEST)
+    prof = UserProfile.objects.filter(email__iexact=email).first()
+    if not prof:
+        return Response({'success': False, 'error': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    prof.kyc_id_type = (request.data.get('id_type') or 'National ID').strip()[:40]
+    prof.kyc_id_number = (request.data.get('id_number') or '').strip()[:80]
+    prof.kyc_document_url = (request.data.get('document_url') or '').strip()
+    prof.kyc_selfie_url = (request.data.get('selfie_url') or '').strip()
+    prof.kyc_status = 'pending'
+    prof.save(update_fields=['kyc_id_type', 'kyc_id_number', 'kyc_document_url', 'kyc_selfie_url', 'kyc_status'])
+    return Response({'success': True, 'kyc_status': 'pending', 'message': 'KYC submitted! LocalFix Admin will review and activate your Verified Badge.'})
+
+
 # ---- REAL MARKETPLACE (BUY, SELL & RENT + VERIFIED SELLER PRIORITY) ----
 
 def _serialize_marketplace_listing(listing, profiles_by_email, now):

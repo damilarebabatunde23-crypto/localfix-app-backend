@@ -75,4 +75,7 @@ urlpatterns = [
     path('paystack/webhook/', views.paystack_webhook_view, name='mobile-paystack-webhook'),
     path('bookings/', views.bookings_list_create_view, name='mobile-bookings'),
     path('bookings/<int:booking_id>/action/', views.booking_action_view, name='mobile-booking-action'),
+    path('bookings/<int:booking_id>/receipt/', views.booking_receipt_view, name='mobile-booking-receipt'),
+    path('referrals/', views.referrals_view, name='mobile-referrals'),
+    path('kyc/submit/', views.kyc_submit_view, name='mobile-kyc-submit'),
 ]

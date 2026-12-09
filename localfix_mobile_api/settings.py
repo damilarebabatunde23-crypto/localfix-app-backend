@@ -37,7 +37,11 @@ MIDDLEWARE = [
 ]
 
 CORS_ALLOW_ALL_ORIGINS = True
-CSRF_TRUSTED_ORIGINS = ['https://*.onrender.com']
+CSRF_TRUSTED_ORIGINS = [
+    'https://*.onrender.com',
+    'https://*.azurewebsites.net',
+    'https://*.azurestaticapps.net',
+]
 
 ROOT_URLCONF = 'localfix_mobile_api.urls'
 
