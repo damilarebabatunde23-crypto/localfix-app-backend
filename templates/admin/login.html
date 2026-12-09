@@ -1,163 +1,66 @@
-{% extends "admin/base_site.html" %}
-{% load i18n static %}
+{% extends "admin/login.html" %}
+{% load static %}
 
 {% block extrastyle %}
 {{ block.super }}
-<link rel="stylesheet" href="{% static 'admin/css/login.css' %}">
 <style>
   body.login {
-    background-color: var(--body-bg);
-    background-image:
-      radial-gradient(850px 380px at 15% 0%, rgba(91, 19, 236, 0.16), transparent 62%),
-      radial-gradient(650px 340px at 90% 10%, rgba(139, 92, 246, 0.12), transparent 60%);
-  }
-
-  body.login #container {
-    border-radius: 22px;
-    border: 1px solid var(--hairline-color);
-    box-shadow: var(--lf-card-shadow);
-    overflow: hidden;
-    max-width: 440px;
-    width: calc(100% - 2rem);
-    margin: 72px auto 32px;
-    background: var(--lf-card-bg);
-  }
-
-  body.login #header {
-    padding: 20px 24px;
+    background: radial-gradient(circle at top right, rgba(21, 128, 216, 0.22), transparent 50%),
+                radial-gradient(circle at bottom left, rgba(245, 130, 32, 0.16), transparent 50%),
+                #12161F !important;
+    min-height: 100vh;
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    justify-content: center;
+    padding: 20px;
   }
-
+  body.login #container {
+    background: #1B212E !important;
+    border: 1px solid #2D3648 !important;
+    border-radius: 22px !important;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55) !important;
+    width: 100%;
+    max-width: 420px !important;
+    min-width: 0 !important;
+    overflow: hidden;
+  }
+  body.login #header {
+    background: linear-gradient(135deg, #1B212E 0%, #1580D8 100%) !important;
+    border-bottom: 2px solid #F58220 !important;
+    padding: 24px 20px !important;
+    text-align: center;
+    justify-content: center;
+  }
   body.login #content {
-    padding: 26px 26px 22px;
+    padding: 26px 26px 28px !important;
   }
-
   body.login .form-row {
-    padding: 8px 0;
+    padding: 8px 0 !important;
   }
-
   body.login .form-row label {
-    display: block;
-    font-weight: 700;
+    color: #CBD5E1 !important;
+    font-weight: 700 !important;
+    font-size: 12.5px !important;
     margin-bottom: 6px;
-    font-size: 13px;
-  }
-
-  body.login .form-row input {
-    width: 100%;
-    box-sizing: border-box;
-    padding: 10px 12px;
-    border-radius: 10px;
-    border: 1px solid var(--border-color);
-    background: var(--body-bg);
-    color: var(--body-fg);
-  }
-
-  body.login .submit-row {
-    padding: 16px 0 4px;
-    text-align: center;
-  }
-
-  body.login .submit-row input {
-    width: 100%;
-    padding: 12px 18px !important;
-    font-size: 14px;
-    cursor: pointer;
-  }
-
-  .lf-login-back {
     display: block;
-    text-align: center;
-    margin-top: 16px;
-    padding: 10px 14px;
-    border-radius: 12px;
-    border: 1px solid var(--border-color);
-    color: var(--link-fg);
-    font-weight: 700;
-    font-size: 13px;
-    text-decoration: none;
   }
-
-  .lf-login-back:hover {
-    border-color: var(--primary);
+  body.login .form-row input {
+    width: 100% !important;
+    box-sizing: border-box !important;
+    height: 44px;
+    font-size: 14px !important;
   }
-
-  .lf-login-subtitle {
-    margin: 0 0 18px;
-    font-size: 13px;
-    color: var(--body-quiet-color);
-    line-height: 1.5;
+  body.login .submit-row {
+    padding: 16px 0 0 !important;
+    margin: 0 !important;
+    background: transparent !important;
+    border: none !important;
+  }
+  body.login .submit-row input {
+    width: 100% !important;
+    height: 46px !important;
+    font-size: 15px !important;
+    border-radius: 12px !important;
   }
 </style>
-{% endblock %}
-
-{% block bodyclass %}{{ block.super }} login{% endblock %}
-
-{% block usertools %}
-<div id="user-tools">
-  <span class="lf-theme-group" role="group" aria-label="Admin theme">
-    <button type="button" class="lf-theme-btn" data-lf-theme="light" aria-pressed="false">☀ White</button>
-    <button type="button" class="lf-theme-btn" data-lf-theme="dark" aria-pressed="false">🌙 Dark</button>
-    <button type="button" class="lf-theme-btn" data-lf-theme="system" aria-pressed="false">Auto</button>
-  </span>
-</div>
-{% endblock %}
-
-{% block nav-global %}{% endblock %}
-{% block nav-sidebar %}{% endblock %}
-{% block content_title %}{% endblock %}
-{% block nav-breadcrumbs %}{% endblock %}
-
-{% block content %}
-<p class="lf-login-subtitle">
-  Sign in with your LocalFix administrator credentials to manage users, verified badges, live GPS trails, payments, and Fixes-Only moderation logs.
-</p>
-
-{% if form.errors and not form.non_field_errors %}
-<p class="errornote">
-  {% blocktranslate count counter=form.errors.items|length %}Please correct the error below.{% plural %}Please correct the errors below.{% endblocktranslate %}
-</p>
-{% endif %}
-
-{% if form.non_field_errors %}
-  {% for error in form.non_field_errors %}
-  <p class="errornote">{{ error }}</p>
-  {% endfor %}
-{% endif %}
-
-<div id="content-main">
-  {% if user.is_authenticated %}
-  <p class="errornote">
-    {% blocktranslate trimmed %}
-      You are authenticated as {{ username }}, but are not authorized to access this page. Would you like to login to a different account?
-    {% endblocktranslate %}
-  </p>
-  {% endif %}
-
-  <form action="{{ app_path }}" method="post" id="login-form">
-    {% csrf_token %}
-    <div class="form-row">
-      {{ form.username.errors }}
-      {{ form.username.label_tag }} {{ form.username }}
-    </div>
-    <div class="form-row">
-      {{ form.password.errors }}
-      {{ form.password.label_tag }} {{ form.password }}
-      <input type="hidden" name="next" value="{{ next }}">
-    </div>
-    {% url 'admin_password_reset' as password_reset_url %}
-    {% if password_reset_url %}
-    <div class="password-reset-link">
-      <a href="{{ password_reset_url }}">{% translate 'Forgotten your password or username?' %}</a>
-    </div>
-    {% endif %}
-    <div class="submit-row">
-      <input type="submit" value="{% translate 'Log in to Admin Console' %}">
-    </div>
-  </form>
-</div>
-
-<a class="lf-login-back" href="/">← Return to Backend Gateway Portal</a>
 {% endblock %}

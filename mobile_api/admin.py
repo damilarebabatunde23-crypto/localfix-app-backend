@@ -24,12 +24,15 @@ from .models import (
     PaymentTransaction,
     ContentModerationLog,
     Notification,
+    CoinTopUp,
+    ServiceBooking,
+    WithdrawalRequest,
 )
 
 # Brand Django Admin for LocalFix
-admin.site.site_header = 'LocalFix Command Admin'
-admin.site.site_title = 'LocalFix Backend Admin'
-admin.site.index_title = 'Global Platform Management & Moderation'
+admin.site.site_header = 'LocalFix Mobile Command Center'
+admin.site.site_title = 'LocalFix Mobile Admin'
+admin.site.index_title = 'Users, Coins, Paystack Payouts, Bookings & Moderation'
 admin.site.site_url = '/'
 
 
@@ -54,7 +57,7 @@ class UserProfileAdmin(admin.ModelAdmin):
     def role_pill(self, obj):
         if (obj.role or '').lower() == 'artisan':
             return mark_safe(
-                '<span style="display:inline-block;padding:2px 9px;border-radius:999px;font-weight:700;font-size:11px;background:#5B13EC;color:#FFFFFF;">Artisan Pro</span>'
+                '<span style="display:inline-block;padding:2px 9px;border-radius:999px;font-weight:700;font-size:11px;background:#1580D8;color:#FFFFFF;">Artisan Pro</span>'
             )
         return mark_safe(
             '<span style="display:inline-block;padding:2px 9px;border-radius:999px;font-weight:700;font-size:11px;background:#0EA5E9;color:#FFFFFF;">Client</span>'
@@ -69,7 +72,7 @@ class UserProfileAdmin(admin.ModelAdmin):
             )
         if obj.verified_until and obj.verified_until > now:
             return format_html(
-                '<span style="color:#7C3AED;font-weight:700;">★ Paid ({})</span>',
+                '<span style="color:#F58220;font-weight:700;">★ Paid ({})</span>',
                 obj.verified_plan or 'active',
             )
         return mark_safe('<span style="opacity:0.6;">Standard</span>')
@@ -253,3 +256,24 @@ class EscrowContractAdmin(admin.ModelAdmin):
     list_display = ('title', 'artisan_name', 'amount_usd', 'status', 'created_at')
     list_filter = ('status',)
     search_fields = ('title', 'artisan_name')
+
+
+@admin.register(CoinTopUp)
+class CoinTopUpAdmin(admin.ModelAdmin):
+    list_display = ('reference', 'user_email', 'coins', 'amount_usd', 'provider', 'status', 'created_at')
+    list_filter = ('status', 'provider', 'created_at')
+    search_fields = ('reference', 'user_email')
+
+
+@admin.register(ServiceBooking)
+class ServiceBookingAdmin(admin.ModelAdmin):
+    list_display = ('booking_code', 'customer_name', 'artisan_name', 'artisan_trade', 'budget_usd', 'status', 'rating', 'created_at')
+    list_filter = ('status', 'rating', 'created_at')
+    search_fields = ('booking_code', 'customer_email', 'artisan_email', 'service_description')
+
+
+@admin.register(WithdrawalRequest)
+class WithdrawalRequestAdmin(admin.ModelAdmin):
+    list_display = ('user_email', 'amount_coins', 'amount_usd', 'payout_method', 'bank_name', 'account_number', 'status', 'created_at')
+    list_filter = ('status', 'payout_method', 'created_at')
+    search_fields = ('user_email', 'bank_name', 'account_number', 'account_name')
