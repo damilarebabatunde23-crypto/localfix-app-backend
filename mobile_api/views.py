@@ -1232,6 +1232,58 @@ def feed_toggle_like(request, post_id):
     return Response({'success': True, 'liked': liked, 'likes': post.likes})
 
 
+@api_view(['GET'])
+def feed_likes_list_view(request, post_id):
+    """Returns the exact list of people who liked a post/video (Facebook-style)."""
+    post = FeedPost.objects.filter(id=post_id).first()
+    if not post:
+        return Response({'success': False, 'error': 'Post not found.'}, status=status.HTTP_404_NOT_FOUND)
+    likes_qs = PostLike.objects.filter(post=post).order_by('-created_at')
+    emails = [l.user_email.lower() for l in likes_qs if l.user_email]
+    profiles = {p.email.lower(): p for p in UserProfile.objects.filter(email__in=emails)}
+    likers = []
+    for lk in likes_qs:
+        em = (lk.user_email or '').lower()
+        prof = profiles.get(em)
+        likers.append({
+            'email': em,
+            'name': prof.full_name if prof and prof.full_name else (em.split('@')[0] if em else 'LocalFix User'),
+            'avatar': prof.avatar_url if prof else '',
+            'role': prof.role if prof else 'Customer',
+            'trade': prof.trade if prof else '',
+            'city': prof.city if prof else '',
+            'is_verified': bool(prof and (prof.is_company_verified or (prof.verified_until and prof.verified_until > timezone.now()))),
+            'created_at': lk.created_at.isoformat() if lk.created_at else '',
+        })
+    return Response({'success': True, 'count': len(likers), 'likers': likers})
+
+
+@api_view(['GET'])
+def reel_likes_list_view(request, reel_id):
+    """Returns the exact list of people who liked a Watch video reel."""
+    reel = VideoReel.objects.filter(id=reel_id).first()
+    if not reel:
+        return Response({'success': False, 'error': 'Reel not found.'}, status=status.HTTP_404_NOT_FOUND)
+    likes_qs = ReelLike.objects.filter(reel=reel).order_by('-created_at')
+    emails = [l.user_email.lower() for l in likes_qs if l.user_email]
+    profiles = {p.email.lower(): p for p in UserProfile.objects.filter(email__in=emails)}
+    likers = []
+    for lk in likes_qs:
+        em = (lk.user_email or '').lower()
+        prof = profiles.get(em)
+        likers.append({
+            'email': em,
+            'name': prof.full_name if prof and prof.full_name else (em.split('@')[0] if em else 'LocalFix User'),
+            'avatar': prof.avatar_url if prof else '',
+            'role': prof.role if prof else 'Customer',
+            'trade': prof.trade if prof else '',
+            'city': prof.city if prof else '',
+            'is_verified': bool(prof and (prof.is_company_verified or (prof.verified_until and prof.verified_until > timezone.now()))),
+            'created_at': lk.created_at.isoformat() if lk.created_at else '',
+        })
+    return Response({'success': True, 'count': len(likers), 'likers': likers})
+
+
 @api_view(['GET', 'POST'])
 def feed_comments_view(request, post_id):
     post = FeedPost.objects.filter(id=post_id).first()
