@@ -51,6 +51,8 @@ class UserProfile(models.Model):
     kyc_id_number = models.CharField(max_length=80, blank=True, default='')
     kyc_document_url = models.TextField(blank=True, default='')
     kyc_selfie_url = models.TextField(blank=True, default='')
+    kyc_ai_score = models.PositiveIntegerField(default=0)
+    kyc_ai_notes = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True, null=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -404,6 +406,9 @@ class ServiceBooking(models.Model):
     location = models.CharField(max_length=180, blank=True, default='Global')
     schedule_slot = models.CharField(max_length=60, default='Today (Express)')
     budget_usd = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    client_agreed = models.BooleanField(default=True)
+    artisan_agreed = models.BooleanField(default=False)
+    negotiation_note = models.CharField(max_length=240, blank=True, default='')
     status = models.CharField(max_length=24, default='requested')  # requested, accepted, escrow_funded, completed, cancelled
     rating = models.PositiveSmallIntegerField(null=True, blank=True)
     review_text = models.TextField(blank=True, default='')

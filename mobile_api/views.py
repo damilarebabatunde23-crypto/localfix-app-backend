@@ -3446,6 +3446,9 @@ def _serialize_booking(b):
         'platform_fee_percent': float(fee_pct),
         'platform_fee_usd': float(fee_usd),
         'artisan_payout_usd': float(net_usd),
+        'client_agreed': bool(b.client_agreed),
+        'artisan_agreed': bool(b.artisan_agreed),
+        'negotiation_note': b.negotiation_note or '',
         'status': b.status,
         'rating': b.rating,
         'review_text': b.review_text,
@@ -3511,13 +3514,57 @@ def booking_action_view(request, booking_id):
     if not booking:
         return Response({'success': False, 'error': 'Booking not found.'}, status=status.HTTP_404_NOT_FOUND)
     action = (request.data.get('action') or '').strip().lower()
+    actor_email = (request.data.get('actor_email') or request.headers.get('X-User-Email') or '').strip().lower()
     if action == 'accept':
         booking.status = 'accepted'
-        booking.save(update_fields=['status'])
+        booking.artisan_agreed = True
+        booking.save(update_fields=['status', 'artisan_agreed'])
+    elif action == 'negotiate':
+        if booking.status in ('completed', 'cancelled'):
+            return Response({'success': False, 'error': 'Cannot negotiate a completed or cancelled booking.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            new_budget = Decimal(str(request.data.get('proposed_budget_usd') or '0')).quantize(Decimal('0.01'))
+        except Exception:
+            return Response({'success': False, 'error': 'Invalid proposed price.'}, status=status.HTTP_400_BAD_REQUEST)
+        if new_budget <= 0:
+            return Response({'success': False, 'error': 'Proposed price must be greater than 0.'}, status=status.HTTP_400_BAD_REQUEST)
+        note = (request.data.get('note') or '').strip()[:240]
+        is_artisan_actor = actor_email and actor_email == (booking.artisan_email or '').lower()
+        booking.budget_usd = new_budget
+        booking.negotiation_note = note or f'Counter-offer: ${float(new_budget):.2f}'
+        booking.artisan_agreed = bool(is_artisan_actor)
+        booking.client_agreed = not bool(is_artisan_actor)
+        if booking.status == 'accepted':
+            booking.status = 'requested'
+        booking.save(update_fields=['budget_usd', 'negotiation_note', 'artisan_agreed', 'client_agreed', 'status'])
+        recipient = booking.customer_email if is_artisan_actor else booking.artisan_email
+        sender_name = booking.artisan_name if is_artisan_actor else booking.customer_name
+        _push_notification(
+            recipient_email=recipient,
+            actor_email=actor_email,
+            actor_name=sender_name,
+            notif_type='booking',
+            title=f'💬 Price Counter-Offer ({booking.booking_code})',
+            body=f'{sender_name} proposed ${float(new_budget):.2f}. Open Escrow Vault to agree or counter-offer.',
+            ref_id=booking.booking_code,
+        )
+    elif action == 'agree':
+        is_artisan_actor = actor_email and actor_email == (booking.artisan_email or '').lower()
+        if is_artisan_actor:
+            booking.artisan_agreed = True
+        else:
+            booking.client_agreed = True
+        if booking.client_agreed and booking.artisan_agreed and booking.status == 'requested':
+            booking.status = 'accepted'
+        booking.save(update_fields=['client_agreed', 'artisan_agreed', 'status'])
     elif action == 'fund_escrow':
         booking.status = 'escrow_funded'
-        booking.save(update_fields=['status'])
+        booking.client_agreed = True
+        booking.artisan_agreed = True
+        booking.save(update_fields=['status', 'client_agreed', 'artisan_agreed'])
     elif action == 'complete':
+        if actor_email and booking.customer_email and actor_email != booking.customer_email.lower():
+            return Response({'success': False, 'error': 'Only the Client can mark the job complete and release Escrow funds.'}, status=status.HTTP_403_FORBIDDEN)
         was_completed = (booking.status == 'completed')
         booking.status = 'completed'
         booking.save(update_fields=['status'])
@@ -3686,9 +3733,92 @@ def referrals_view(request):
     })
 
 
+def _ai_verify_kyc_submission(prof):
+    """Backend AI Verification Checker for dropped KYC info (format + fraud signals + optional Gemini AI review)."""
+    id_type = (prof.kyc_id_type or '').strip()
+    id_num = (prof.kyc_id_number or '').strip()
+    clean_num = ''.join(ch for ch in id_num if ch.isalnum())
+    score = 50
+    notes = []
+
+    if not clean_num or len(clean_num) < 6:
+        score -= 35
+        notes.append('ID number too short')
+    elif len(set(clean_num.lower())) <= 2 or clean_num.lower() in ('123456', '12345678', '123456789', '1234567890', '12345678901', '00000000', 'test123', 'abcdef'):
+        score = 12
+        notes.append('Flagged as placeholder/repeated characters')
+    else:
+        lt = id_type.lower()
+        if 'nin' in lt or 'bvn' in lt:
+            if clean_num.isdigit() and len(clean_num) == 11:
+                score += 30
+                notes.append('Valid 11-digit NIN/BVN format')
+            else:
+                score -= 15
+                notes.append('Expected 11 numeric digits for NIN/BVN')
+        elif 'passport' in lt:
+            if 7 <= len(clean_num) <= 10:
+                score += 28
+                notes.append('Valid Passport alphanumeric length')
+            else:
+                score -= 10
+                notes.append('Unusual Passport length')
+        elif 'driver' in lt:
+            if 8 <= len(clean_num) <= 16:
+                score += 25
+                notes.append('Valid Driver License format')
+        else:
+            if len(clean_num) >= 8:
+                score += 24
+                notes.append('Valid National ID length')
+
+    if prof.name and len(prof.name.strip().split()) >= 2:
+        score += 10
+        notes.append('Full name present')
+    if prof.city and 'detecting' not in prof.city.lower():
+        score += 6
+        notes.append(f'GPS city: {prof.city}')
+    if prof.phone and len(prof.phone.strip()) >= 7:
+        score += 6
+        notes.append('Phone on file')
+
+    score = max(5, min(98, score))
+
+    # Optional Gemini AI verification review if GEMINI_API_KEY is configured
+    gemini_key = os.environ.get('GEMINI_API_KEY', '').strip()
+    if gemini_key:
+        try:
+            prompt = (
+                f"You are LocalFix KYC AI Verifier. Review this ID submission for obvious fraud/gibberish only "
+                f"(do not ask for private info). Name: '{prof.name}', Role: '{prof.role}', Trade: '{prof.trade}', "
+                f"City: '{prof.city}', ID Type: '{id_type}', ID Length: {len(clean_num)}, Masked: '{clean_num[:3]}***{clean_num[-2:]}'. "
+                f"Reply in 1 short sentence with a risk verdict (LOW/MEDIUM/HIGH RISK) and reason."
+            )
+            body = json.dumps({'contents': [{'parts': [{'text': prompt}]}], 'generationConfig': {'maxOutputTokens': 80}}).encode('utf-8')
+            req = urllib.request.Request(
+                f'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={gemini_key}',
+                data=body,
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                gdata = json.loads(resp.read().decode('utf-8'))
+            ai_verdict = gdata['candidates'][0]['content']['parts'][0]['text'].strip()
+            if ai_verdict:
+                notes.append(f'Gemini AI: {ai_verdict[:160]}')
+                if 'HIGH RISK' in ai_verdict.upper():
+                    score = min(score, 25)
+                elif 'LOW RISK' in ai_verdict.upper():
+                    score = max(score, 85)
+        except Exception:
+            pass
+
+    return score, ' · '.join(notes)
+
+
 @api_view(['POST'])
 def kyc_submit_view(request):
-    """Artisan / User KYC ID Verification submission with small Paystack verification fee ($2 USD default, configurable via KYC_FEE_USD)."""
+    """Artisan / User KYC ID Verification submission with AI Verification Check + Paystack fee."""
     email = (request.data.get('email') or request.headers.get('X-User-Email') or '').strip().lower()
     if not email:
         return Response({'success': False, 'error': 'email is required.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -3700,13 +3830,16 @@ def kyc_submit_view(request):
     prof.kyc_id_number = (request.data.get('id_number') or '').strip()[:80]
     prof.kyc_document_url = (request.data.get('document_url') or '').strip()
     prof.kyc_selfie_url = (request.data.get('selfie_url') or '').strip()
+    ai_score, ai_notes = _ai_verify_kyc_submission(prof)
+    prof.kyc_ai_score = ai_score
+    prof.kyc_ai_notes = ai_notes
     prof.kyc_status = 'pending'
-    prof.save(update_fields=['kyc_id_type', 'kyc_id_number', 'kyc_document_url', 'kyc_selfie_url', 'kyc_status'])
+    prof.save(update_fields=['kyc_id_type', 'kyc_id_number', 'kyc_document_url', 'kyc_selfie_url', 'kyc_ai_score', 'kyc_ai_notes', 'kyc_status'])
 
     try:
-        fee_usd = Decimal(os.environ.get('KYC_FEE_USD', '2.00').strip())
+        fee_usd = Decimal(os.environ.get('KYC_FEE_USD', '5.00').strip())
     except Exception:
-        fee_usd = Decimal('2.00')
+        fee_usd = Decimal('5.00')
 
     req_currency = (request.data.get('currency') or prof.currency_code or 'NGN').strip().upper()
     currency_rates = {

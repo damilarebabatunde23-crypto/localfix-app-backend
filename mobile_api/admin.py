@@ -54,14 +54,18 @@ class UserProfileAdmin(admin.ModelAdmin):
     readonly_fields = ('created_at', 'updated_at', 'location_updated_at')
     actions = ('approve_kyc_verification', 'reject_kyc_verification', 'grant_company_verified', 'revoke_verified_badge', 'unlock_accounts')
 
-    @admin.display(description='KYC Review')
+    @admin.display(description='KYC Review (AI Checked)')
     def kyc_badge(self, obj):
         st = (obj.kyc_status or 'unverified').lower()
+        score = int(obj.kyc_ai_score or 0)
         if st == 'approved':
-            return mark_safe('<span style="color:#10B981;font-weight:800;">✔ KYC Approved</span>')
+            return format_html('<span style="color:#10B981;font-weight:800;">✔ Approved (AI {}%)</span>', score)
         if st == 'pending':
+            color = '#10B981' if score >= 75 else ('#F58220' if score >= 45 else '#EF4444')
             return format_html(
-                '<span style="color:#F58220;font-weight:800;">⏳ Pending ({})</span>',
+                '<span style="color:{};font-weight:800;">⏳ Pending · 🤖 AI {}% ({})</span>',
+                color,
+                score,
                 obj.kyc_id_type or 'ID',
             )
         if st == 'rejected':
