@@ -3688,7 +3688,7 @@ def referrals_view(request):
 
 @api_view(['POST'])
 def kyc_submit_view(request):
-    """Artisan / User KYC ID Verification submission for 1-click Admin approval."""
+    """Artisan / User KYC ID Verification submission with small Paystack verification fee ($2 USD default, configurable via KYC_FEE_USD)."""
     email = (request.data.get('email') or request.headers.get('X-User-Email') or '').strip().lower()
     if not email:
         return Response({'success': False, 'error': 'email is required.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -3696,13 +3696,84 @@ def kyc_submit_view(request):
     if not prof:
         return Response({'success': False, 'error': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-    prof.kyc_id_type = (request.data.get('id_type') or 'National ID').strip()[:40]
+    prof.kyc_id_type = (request.data.get('id_type') or 'National ID / NIN').strip()[:40]
     prof.kyc_id_number = (request.data.get('id_number') or '').strip()[:80]
     prof.kyc_document_url = (request.data.get('document_url') or '').strip()
     prof.kyc_selfie_url = (request.data.get('selfie_url') or '').strip()
     prof.kyc_status = 'pending'
     prof.save(update_fields=['kyc_id_type', 'kyc_id_number', 'kyc_document_url', 'kyc_selfie_url', 'kyc_status'])
-    return Response({'success': True, 'kyc_status': 'pending', 'message': 'KYC submitted! LocalFix Admin will review and activate your Verified Badge.'})
+
+    try:
+        fee_usd = Decimal(os.environ.get('KYC_FEE_USD', '2.00').strip())
+    except Exception:
+        fee_usd = Decimal('2.00')
+
+    req_currency = (request.data.get('currency') or prof.currency_code or 'NGN').strip().upper()
+    currency_rates = {
+        'USD': Decimal('1'), 'NGN': Decimal(os.environ.get('USD_TO_NGN_RATE', '1550')),
+        'GHS': Decimal('15.5'), 'KES': Decimal('130'), 'ZAR': Decimal('18.5'),
+        'XOF': Decimal('605'), 'GBP': Decimal('0.79'), 'EUR': Decimal('0.92'),
+        'CAD': Decimal('1.38'), 'AUD': Decimal('1.53'), 'AED': Decimal('3.67'),
+        'INR': Decimal('84'), 'UGX': Decimal('3700'), 'TZS': Decimal('2650'),
+        'EGP': Decimal('49'), 'BRL': Decimal('5.7'),
+    }
+    try:
+        custom_local = request.data.get('amount_local')
+        local_amount = Decimal(str(custom_local)).quantize(Decimal('0.01')) if custom_local else (
+            fee_usd * currency_rates.get(req_currency, Decimal('1'))
+        ).quantize(Decimal('0.01'))
+    except Exception:
+        local_amount = (fee_usd * currency_rates.get(req_currency, Decimal('1'))).quantize(Decimal('0.01'))
+
+    ref = f'LF-KYC-{secrets.token_hex(5).upper()}'
+    paystack_key = os.environ.get('PAYSTACK_SECRET_KEY', '').strip()
+    paystack_supported = {'NGN', 'GHS', 'ZAR', 'KES', 'USD', 'XOF'}
+    charge_currency = req_currency if req_currency in paystack_supported else 'USD'
+    charge_amount = local_amount if charge_currency == req_currency else fee_usd
+
+    checkout_url = ''
+    if paystack_key and charge_amount > 0:
+        try:
+            payload = json.dumps({
+                'email': email,
+                'amount': int((charge_amount * 100).quantize(Decimal('1'))),
+                'currency': charge_currency,
+                'reference': ref,
+                'metadata': {
+                    'type': 'kyc_verification',
+                    'email': email,
+                    'id_type': prof.kyc_id_type,
+                    'display_currency': req_currency,
+                    'display_amount': float(local_amount),
+                },
+            }).encode('utf-8')
+            req = urllib.request.Request(
+                'https://api.paystack.co/transaction/initialize',
+                data=payload,
+                headers={'Authorization': f'Bearer {paystack_key}', 'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                pdata = json.loads(resp.read().decode('utf-8'))
+            if pdata.get('status') and pdata.get('data', {}).get('authorization_url'):
+                checkout_url = pdata['data']['authorization_url']
+        except Exception:
+            checkout_url = ''
+
+    return Response({
+        'success': True,
+        'kyc_status': 'pending',
+        'reference': ref,
+        'fee_usd': float(fee_usd),
+        'currency': req_currency,
+        'amount_local': float(local_amount),
+        'checkout_url': checkout_url,
+        'message': (
+            'KYC submitted! Complete the small verification fee on Paystack for priority Admin approval.'
+            if checkout_url
+            else f'KYC submitted (Verification fee: {req_currency} {local_amount}). Add PAYSTACK_SECRET_KEY on Render to open live Paystack checkout.'
+        ),
+    })
 
 
 # ---- REAL MARKETPLACE (BUY, SELL & RENT + VERIFIED SELLER PRIORITY) ----
