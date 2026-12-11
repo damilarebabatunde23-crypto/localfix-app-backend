@@ -2572,24 +2572,33 @@ def live_stream_interact_view(request, stream_id):
         gift_emoji = (request.data.get('gift_emoji') or '🔧').strip()
         coins = max(1, int(request.data.get('coins') or 10))
 
-        # Deduct coins from sender's LocalFix Wallet (prevents free-gift withdrawal abuse!)
-        if sender_email:
-            sender_prof = UserProfile.objects.filter(email__iexact=sender_email).first()
-            if sender_prof:
-                if (sender_prof.wallet_coins or 0) < coins:
-                    return Response(
-                        {
-                            'success': False,
-                            'insufficient_coins': True,
-                            'wallet_coins': int(sender_prof.wallet_coins or 0),
-                            'required_coins': coins,
-                            'error': f'Not enough coins ({sender_prof.wallet_coins or 0} available, need {coins}). Tap Buy Coins to top up!',
-                        },
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
-                sender_prof.wallet_coins = max(0, (sender_prof.wallet_coins or 0) - coins)
-                sender_prof.wallet_balance_usd = (Decimal(sender_prof.wallet_coins) * Decimal('0.01')).quantize(Decimal('0.01'))
-                sender_prof.save(update_fields=['wallet_coins', 'wallet_balance_usd'])
+        # Strictly require a valid sender profile with sufficient real wallet coins (ZERO free gifts!)
+        sender_prof = UserProfile.objects.filter(email__iexact=sender_email).first() if sender_email else None
+        if not sender_prof:
+            return Response(
+                {
+                    'success': False,
+                    'insufficient_coins': True,
+                    'wallet_coins': 0,
+                    'required_coins': coins,
+                    'error': 'Please log in and buy LocalFix Coins to send Live Gifts.',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if (sender_prof.wallet_coins or 0) < coins:
+            return Response(
+                {
+                    'success': False,
+                    'insufficient_coins': True,
+                    'wallet_coins': int(sender_prof.wallet_coins or 0),
+                    'required_coins': coins,
+                    'error': f'Not enough coins ({sender_prof.wallet_coins or 0} available, need {coins}). Tap Buy Coins to top up!',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        sender_prof.wallet_coins = max(0, (sender_prof.wallet_coins or 0) - coins)
+        sender_prof.wallet_balance_usd = (Decimal(sender_prof.wallet_coins) * Decimal('0.01')).quantize(Decimal('0.01'))
+        sender_prof.save(update_fields=['wallet_coins', 'wallet_balance_usd'])
         tier = (request.data.get('tier') or ('mega' if coins >= 10000 else ('epic' if coins >= 1000 else 'standard'))).strip()
         target = (request.data.get('target') or 'host').strip().lower()
         session.gift_coins += coins
