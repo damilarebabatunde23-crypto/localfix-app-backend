@@ -1,5 +1,22 @@
 from pathlib import Path
 import os
+import sys
+
+# Python 3.14 compatibility guard for Django < 5.2 BaseContext.__copy__ (fixes Admin 500 on changelist/add/edit pages)
+if sys.version_info >= (3, 14):
+    try:
+        from copy import copy as _py_copy
+        from django.template import context as _dj_ctx
+
+        def _safe_base_context_copy(self):
+            duplicate = object.__new__(self.__class__)
+            duplicate.__dict__.update(self.__dict__)
+            duplicate.dicts = self.dicts[:]
+            return duplicate
+
+        _dj_ctx.BaseContext.__copy__ = _safe_base_context_copy
+    except Exception:
+        pass
 
 try:
     import dj_database_url
