@@ -2568,9 +2568,9 @@ def live_stream_interact_view(request, stream_id):
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        gift_name = (request.data.get('gift_name') or 'Wrench').strip()
-        gift_emoji = (request.data.get('gift_emoji') or '🔧').strip()
-        coins = max(1, int(request.data.get('coins') or 10))
+        gift_name = (request.data.get('gift_name') or 'Tape Measure').strip()
+        gift_emoji = (request.data.get('gift_emoji') or '📏').strip()
+        coins = max(50, int(request.data.get('coins') or 50))
 
         # Strictly require a valid sender profile with sufficient real wallet coins (ZERO free gifts!)
         sender_prof = UserProfile.objects.filter(email__iexact=sender_email).first() if sender_email else None
