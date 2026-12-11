@@ -421,7 +421,7 @@ def verify_subscription_view(request):
         try:
             req = urllib.request.Request(
                 f'https://api.paystack.co/transaction/verify/{urllib.parse.quote(reference)}',
-                headers={'Authorization': f'Bearer {paystack_key}'},
+                headers={'Authorization': f'Bearer {paystack_key}', 'Accept': 'application/json', 'User-Agent': 'LocalFix-Backend/1.0 (https://localfix.app)'},
             )
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
@@ -3239,12 +3239,12 @@ def wallet_topup_init_view(request):
     charge_amount = local_amount if charge_currency == req_currency else amount_usd
 
     if paystack_key:
-        try:
-            amount_minor = int((charge_amount * 100).quantize(Decimal('1')))
+        def _call_paystack_init(curr, amt_decimal):
+            amount_minor = int((amt_decimal * 100).quantize(Decimal('1')))
             payload = json.dumps({
                 'email': email,
                 'amount': amount_minor,
-                'currency': charge_currency,
+                'currency': curr,
                 'reference': ref,
                 'metadata': {
                     'type': 'coin_topup',
@@ -3260,11 +3260,30 @@ def wallet_topup_init_view(request):
                 headers={
                     'Authorization': f'Bearer {paystack_key}',
                     'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                    'User-Agent': 'LocalFix-Backend/1.0 (https://localfix.app)',
                 },
                 method='POST',
             )
             with urllib.request.urlopen(req, timeout=15) as resp:
-                pdata = json.loads(resp.read().decode('utf-8'))
+                return json.loads(resp.read().decode('utf-8'))
+
+        try:
+            try:
+                pdata = _call_paystack_init(charge_currency, charge_amount)
+            except urllib.error.HTTPError as http_err:
+                err_body = http_err.read().decode('utf-8', errors='ignore')
+                # If merchant Paystack account only supports NGN, automatically retry in NGN!
+                if charge_currency != 'NGN' and http_err.code in (400, 403):
+                    ngn_amt = (amount_usd * currency_rates['NGN']).quantize(Decimal('0.01'))
+                    charge_currency = 'NGN'
+                    charge_amount = ngn_amt
+                    pdata = _call_paystack_init('NGN', ngn_amt)
+                else:
+                    return Response(
+                        {'success': False, 'error': f'Paystack HTTP {http_err.code}: {err_body[:220]}'},
+                        status=status.HTTP_502_BAD_GATEWAY,
+                    )
             if pdata.get('status') and pdata.get('data', {}).get('authorization_url'):
                 return Response({
                     'success': True,
@@ -3277,6 +3296,10 @@ def wallet_topup_init_view(request):
                     'checkout_url': pdata['data']['authorization_url'],
                     'provider': 'paystack',
                 }, status=status.HTTP_201_CREATED)
+            return Response(
+                {'success': False, 'error': pdata.get('message') or 'Paystack did not return a checkout URL.'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
         except Exception as exc:
             return Response({'success': False, 'error': f'Paystack init error: {exc}'}, status=status.HTTP_502_BAD_GATEWAY)
 
@@ -3313,7 +3336,7 @@ def wallet_topup_verify_view(request):
     try:
         req = urllib.request.Request(
             f'https://api.paystack.co/transaction/verify/{urllib.parse.quote(ref)}',
-            headers={'Authorization': f'Bearer {paystack_key}'},
+            headers={'Authorization': f'Bearer {paystack_key}', 'Accept': 'application/json', 'User-Agent': 'LocalFix-Backend/1.0 (https://localfix.app)'},
             method='GET',
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -3339,7 +3362,7 @@ def paystack_banks_view(request):
         try:
             req = urllib.request.Request(
                 'https://api.paystack.co/bank?country=nigeria&perPage=100',
-                headers={'Authorization': f'Bearer {paystack_key}'},
+                headers={'Authorization': f'Bearer {paystack_key}', 'Accept': 'application/json', 'User-Agent': 'LocalFix-Backend/1.0 (https://localfix.app)'},
                 method='GET',
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
@@ -3369,7 +3392,7 @@ def paystack_resolve_account_view(request):
 
     try:
         url = f'https://api.paystack.co/bank/resolve?account_number={urllib.parse.quote(account_number)}&bank_code={urllib.parse.quote(bank_code)}'
-        req = urllib.request.Request(url, headers={'Authorization': f'Bearer {paystack_key}'}, method='GET')
+        req = urllib.request.Request(url, headers={'Authorization': f'Bearer {paystack_key}', 'Accept': 'application/json', 'User-Agent': 'LocalFix-Backend/1.0 (https://localfix.app)'}, method='GET')
         with urllib.request.urlopen(req, timeout=12) as resp:
             pdata = json.loads(resp.read().decode('utf-8'))
         if pdata.get('status') and pdata.get('data', {}).get('account_name'):
@@ -3716,29 +3739,23 @@ def referrals_view(request):
     if not inviter:
         return Response({'success': False, 'error': 'Referral code not found. Double-check the code and try again.'}, status=status.HTTP_404_NOT_FOUND)
 
-    bonus = 200
+    bonus = 0
     prof.referred_by = inviter.email
-    prof.wallet_coins = int(prof.wallet_coins or 0) + bonus
-    prof.referral_bonus_coins = int(prof.referral_bonus_coins or 0) + bonus
-    prof.save(update_fields=['referred_by', 'wallet_coins', 'referral_bonus_coins'])
-
-    inviter.wallet_coins = int(inviter.wallet_coins or 0) + bonus
-    inviter.referral_bonus_coins = int(inviter.referral_bonus_coins or 0) + bonus
-    inviter.save(update_fields=['wallet_coins', 'referral_bonus_coins'])
+    prof.save(update_fields=['referred_by'])
 
     _push_notification(
         recipient_email=inviter.email,
         actor_email=prof.email,
         actor_name=prof.name,
         notif_type='general',
-        title='🎁 Referral Bonus Credited (+200 Coins)!',
-        body=f'{prof.name} joined LocalFix using your code {code}. You earned +200 bonus coins!',
+        title='🎉 New Friend Joined With Your Code!',
+        body=f'{prof.name} joined LocalFix using your ambassador code {code}!',
     )
     return Response({
         'success': True,
         'bonus_coins': bonus,
-        'wallet_coins': prof.wallet_coins,
-        'message': f'🎉 Success! You and {inviter.name} both received +200 LocalFix Coins!',
+        'wallet_coins': int(prof.wallet_coins or 0),
+        'message': f'🎉 Linked to {inviter.name}\'s LocalFix Ambassador network!',
     })
 
 
@@ -3892,7 +3909,7 @@ def kyc_submit_view(request):
             req = urllib.request.Request(
                 'https://api.paystack.co/transaction/initialize',
                 data=payload,
-                headers={'Authorization': f'Bearer {paystack_key}', 'Content-Type': 'application/json'},
+                headers={'Authorization': f'Bearer {paystack_key}', 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': 'LocalFix-Backend/1.0 (https://localfix.app)'},
                 method='POST',
             )
             with urllib.request.urlopen(req, timeout=15) as resp:
