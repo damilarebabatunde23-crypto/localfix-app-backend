@@ -72,6 +72,7 @@ if os.environ.get('DATABASE_URL') and dj_database_url is not None:
             ssl_require=os.environ.get('DATABASE_SSL', 'True') == 'True',
         )
     }
+    DATABASES['default']['DISABLE_SERVER_SIDE_CURSORS'] = True
     DATABASES['default'].setdefault('OPTIONS', {})
     DATABASES['default']['OPTIONS']['connect_timeout'] = 10
 else:
