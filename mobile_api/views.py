@@ -642,6 +642,63 @@ def location_history_view(request):
     return Response({'success': True, 'count': len(logs), 'history': logs})
 
 
+def _upload_to_cloudinary(raw_bytes: bytes, uuid_key: str, safe_name: str, content_type: str):
+    """Upload media bytes to Cloudinary when configured; returns secure HTTPS URL or None."""
+    cloudinary_url = (os.environ.get('CLOUDINARY_URL') or '').strip()
+    cloud_name = (os.environ.get('CLOUDINARY_CLOUD_NAME') or '').strip()
+    api_key = (os.environ.get('CLOUDINARY_API_KEY') or '').strip()
+    api_secret = (os.environ.get('CLOUDINARY_API_SECRET') or '').strip()
+
+    if not cloudinary_url and not (cloud_name and api_key and api_secret):
+        return None
+
+    try:
+        import io
+        import cloudinary
+        import cloudinary.uploader
+
+        if cloudinary_url:
+            cloudinary.config(cloudinary_url=cloudinary_url, secure=True)
+        else:
+            cloudinary.config(
+                cloud_name=cloud_name,
+                api_key=api_key,
+                api_secret=api_secret,
+                secure=True,
+            )
+
+        folder = (os.environ.get('CLOUDINARY_FOLDER') or 'localfix').strip() or 'localfix'
+        file_obj = io.BytesIO(raw_bytes)
+        file_obj.name = safe_name
+        is_video = content_type.startswith('video/') or safe_name.lower().endswith(
+            ('.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v')
+        )
+        resource_type = 'video' if is_video else 'auto'
+
+        if len(raw_bytes) > 15 * 1024 * 1024:
+            result = cloudinary.uploader.upload_large(
+                file_obj,
+                resource_type=resource_type,
+                folder=folder,
+                public_id=uuid_key,
+                overwrite=True,
+                unique_filename=False,
+            )
+        else:
+            result = cloudinary.uploader.upload(
+                file_obj,
+                resource_type=resource_type,
+                folder=folder,
+                public_id=uuid_key,
+                overwrite=True,
+                unique_filename=False,
+            )
+        return result.get('secure_url') or result.get('url')
+    except Exception as exc:
+        print(f'[LocalFix] Cloudinary upload error (falling back to DB): {exc}')
+        return None
+
+
 @api_view(['POST'])
 @parser_classes([MultiPartParser, FormParser])
 def media_upload_view(request):
@@ -655,7 +712,15 @@ def media_upload_view(request):
     safe_name = f'{uuid_key}{ext}'
     content_type = uploaded.content_type or mimetypes.guess_type(safe_name)[0] or 'application/octet-stream'
 
-    # Store permanently in database (persists across Render restarts when backed by PostgreSQL!)
+    # Prefer Cloudinary CDN (25 GB free tier) so videos/images never fill up PostgreSQL quota!
+    cloud_url = _upload_to_cloudinary(raw_bytes, uuid_key, safe_name, content_type)
+    if cloud_url:
+        return Response(
+            {'success': True, 'url': cloud_url, 'filename': safe_name, 'storage': 'cloudinary'},
+            status=status.HTTP_201_CREATED,
+        )
+
+    # Fallback: store in database if Cloudinary env vars are not configured yet
     StoredMedia.objects.create(
         uuid_key=uuid_key,
         filename=safe_name,
@@ -668,7 +733,10 @@ def media_upload_view(request):
     abs_url = request.build_absolute_uri(rel_url)
     if 'onrender.com' in abs_url and abs_url.startswith('http://'):
         abs_url = abs_url.replace('http://', 'https://', 1)
-    return Response({'success': True, 'url': abs_url, 'filename': safe_name}, status=status.HTTP_201_CREATED)
+    return Response(
+        {'success': True, 'url': abs_url, 'filename': safe_name, 'storage': 'database'},
+        status=status.HTTP_201_CREATED,
+    )
 
 
 # ---- STRICT CONTENT, PROFESSION & NSFW MODERATION (3 WARNINGS -> 7-DAY BLOCK -> 1 MONTH+ BLOCK) ----
