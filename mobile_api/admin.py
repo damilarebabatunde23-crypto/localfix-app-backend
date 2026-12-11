@@ -52,7 +52,12 @@ class UserProfileAdmin(admin.ModelAdmin):
     list_filter = ('role', 'kyc_status', 'is_company_verified', 'verified_plan', 'auth_provider', 'country_code')
     search_fields = ('name', 'email', 'handle', 'trade', 'city', 'exact_address', 'phone', 'referral_code', 'kyc_id_number')
     readonly_fields = ('created_at', 'updated_at', 'location_updated_at')
-    actions = ('approve_kyc_verification', 'reject_kyc_verification', 'grant_company_verified', 'revoke_verified_badge', 'unlock_accounts')
+    actions = ('approve_kyc_verification', 'reject_kyc_verification', 'reset_wallet_coins_to_zero', 'grant_company_verified', 'revoke_verified_badge', 'unlock_accounts')
+
+    @admin.action(description='🪙 Reset Selected Users Wallet Coins to 0')
+    def reset_wallet_coins_to_zero(self, request, queryset):
+        updated = queryset.update(wallet_coins=0, wallet_balance_usd=0)
+        self.message_user(request, f'Reset wallet coins to 0 for {updated} user(s).')
 
     @admin.display(description='KYC Review (AI Checked)')
     def kyc_badge(self, obj):
