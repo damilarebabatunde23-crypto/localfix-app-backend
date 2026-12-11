@@ -2647,12 +2647,22 @@ def live_stream_interact_view(request, stream_id):
                     update_fields.append('battle_host_points')
                     target_label = f' to {session.host_name}'
 
-        # Credit recipient's LocalFix Wallet (100 coins = $1.00 USD creator/game earnings)
+        # TikTok-style Live Gift Commission Split (Default: 70% Streamer / 30% LocalFix, configurable via GIFT_COMMISSION_PERCENT)
+        try:
+            gift_comm_pct = Decimal(os.environ.get('GIFT_COMMISSION_PERCENT', '30').strip())
+            if gift_comm_pct < Decimal('0') or gift_comm_pct > Decimal('70'):
+                gift_comm_pct = Decimal('30')
+        except Exception:
+            gift_comm_pct = Decimal('30')
+        creator_share_ratio = (Decimal('100') - gift_comm_pct) / Decimal('100')
+        creator_coins = max(1, int((Decimal(coins) * creator_share_ratio).quantize(Decimal('1'))))
+        creator_usd = (Decimal(creator_coins) * Decimal('0.01')).quantize(Decimal('0.01'))
+
         if recipient_email:
             rec_profile = UserProfile.objects.filter(email__iexact=recipient_email).first()
             if rec_profile:
-                rec_profile.wallet_coins = (rec_profile.wallet_coins or 0) + coins
-                rec_profile.wallet_balance_usd = (rec_profile.wallet_balance_usd or Decimal('0.00')) + (Decimal(coins) * Decimal('0.01'))
+                rec_profile.wallet_coins = (rec_profile.wallet_coins or 0) + creator_coins
+                rec_profile.wallet_balance_usd = (Decimal(rec_profile.wallet_coins) * Decimal('0.01')).quantize(Decimal('0.01'))
                 rec_profile.save(update_fields=['wallet_coins', 'wallet_balance_usd'])
         comments.append({
             'user': user_name,
