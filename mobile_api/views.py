@@ -2570,7 +2570,7 @@ def live_stream_interact_view(request, stream_id):
             )
         gift_name = (request.data.get('gift_name') or 'Tape Measure').strip()
         gift_emoji = (request.data.get('gift_emoji') or '📏').strip()
-        coins = max(50, int(request.data.get('coins') or 50))
+        coins = max(10, int(request.data.get('coins') or 10))
 
         # Strictly require a valid sender profile with sufficient real wallet coins (ZERO free gifts!)
         sender_prof = UserProfile.objects.filter(email__iexact=sender_email).first() if sender_email else None
@@ -3140,10 +3140,13 @@ def wallet_withdraw_view(request):
 # ---- COIN TOP-UP ("BUY COINS"), PAYSTACK BANKS, ACCOUNT RESOLVE & SIGNED WEBHOOK ----
 
 COIN_PACKS = {
-    500: Decimal('6.00'),
-    1500: Decimal('17.50'),
-    5000: Decimal('55.00'),
-    15000: Decimal('155.00'),
+    100: Decimal('1.00'),
+    300: Decimal('3.00'),
+    500: Decimal('5.00'),
+    1000: Decimal('10.00'),
+    1500: Decimal('15.00'),
+    5000: Decimal('50.00'),
+    15000: Decimal('150.00'),
 }
 
 DEFAULT_BANKS = [
