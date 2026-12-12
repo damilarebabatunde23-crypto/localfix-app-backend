@@ -4727,9 +4727,17 @@ def localfix_ai_ask_view(request):
                 continue
 
     if groq_key:
-        try:
+        groq_models = [
+            'llama-3.3-70b-versatile',
+            'llama-3.1-8b-instant',
+            'meta-llama/llama-4-scout-17b-16e-instruct',
+            'qwen/qwen3-32b',
+            'openai/gpt-oss-20b',
+        ]
+        # Auto-discover live available Groq models if static list fails
+        def _try_groq_model(m_name):
             body = json.dumps({
-                'model': 'llama-3.3-70b-versatile',
+                'model': m_name,
                 'messages': [
                     {'role': 'system', 'content': system_context},
                     {'role': 'user', 'content': question},
@@ -4743,23 +4751,69 @@ def localfix_ai_ask_view(request):
                 headers={
                     'Authorization': f'Bearer {groq_key}',
                     'Content-Type': 'application/json',
+                    'Accept': 'application/json',
                     'User-Agent': 'LocalFix-Backend/1.0',
                 },
                 method='POST',
             )
             with urllib.request.urlopen(req, timeout=16) as resp:
                 odata = json.loads(resp.read().decode('utf-8'))
-            answer = odata['choices'][0]['message']['content'].strip()
-            if answer:
-                return Response({
-                    'success': True,
-                    'answer': answer,
-                    'engine': 'groq_llama_3_3_70b',
-                    'recommended_users': recommended_users,
-                })
+            return (odata['choices'][0]['message']['content'] or '').strip()
+
+        for gm in groq_models:
+            try:
+                answer = _try_groq_model(gm)
+                if answer:
+                    return Response({
+                        'success': True,
+                        'answer': answer,
+                        'engine': f'groq:{gm}',
+                        'recommended_users': recommended_users,
+                    })
+            except urllib.error.HTTPError as he:
+                err_txt = he.read().decode('utf-8', errors='ignore')[:180]
+                ai_debug = f'groq_{gm}_http_{he.code}:{err_txt}'
+                print(f'[LocalFix AI] {ai_debug}')
+                if he.code in (401, 403):
+                    break
+                continue
+            except Exception as exc:
+                ai_debug = f'groq_{gm}_err:{str(exc)[:140]}'
+                print(f'[LocalFix AI] {ai_debug}')
+                continue
+
+        # Dynamic model fallback via Groq /models endpoint
+        try:
+            mreq = urllib.request.Request(
+                'https://api.groq.com/openai/v1/models',
+                headers={
+                    'Authorization': f'Bearer {groq_key}',
+                    'Accept': 'application/json',
+                    'User-Agent': 'LocalFix-Backend/1.0',
+                },
+                method='GET',
+            )
+            with urllib.request.urlopen(mreq, timeout=10) as mresp:
+                mdata = json.loads(mresp.read().decode('utf-8'))
+            for item in (mdata.get('data') or []):
+                mid = (item.get('id') or '').strip()
+                if not mid or any(bad in mid.lower() for bad in ('whisper', 'tts', 'guard', 'embed', 'vision')):
+                    continue
+                if mid in groq_models:
+                    continue
+                try:
+                    answer = _try_groq_model(mid)
+                    if answer:
+                        return Response({
+                            'success': True,
+                            'answer': answer,
+                            'engine': f'groq:{mid}',
+                            'recommended_users': recommended_users,
+                        })
+                except Exception:
+                    continue
         except Exception as exc:
-            ai_debug = f'groq_err:{str(exc)[:140]}'
-            print(f'[LocalFix AI] {ai_debug}')
+            ai_debug = f'{ai_debug} | list_models_err:{str(exc)[:100]}'
 
     if openai_key:
         try:
