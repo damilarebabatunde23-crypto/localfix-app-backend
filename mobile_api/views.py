@@ -3506,18 +3506,19 @@ def paystack_webhook_view(request):
         topup = CoinTopUp.objects.filter(reference=ref).first()
         if topup:
             _credit_coin_topup(topup)
-        # 2. Verification Badge Subscription
+        # 2. Verification Badge Subscription (only for weekly/monthly/yearly plans, not escrow!)
         tx = PaymentTransaction.objects.filter(reference=ref).first()
         if tx and tx.status != 'paid':
             tx.status = 'paid'
             tx.verified_at = timezone.now()
             tx.save(update_fields=['status', 'verified_at'])
-            days = 365 if tx.plan == 'yearly' else (30 if tx.plan == 'monthly' else 7)
-            prof = UserProfile.objects.filter(email__iexact=tx.user_email).first()
-            if prof:
-                prof.verified_plan = tx.plan
-                prof.verified_until = timezone.now() + timedelta(days=days)
-                prof.save(update_fields=['verified_plan', 'verified_until'])
+            if tx.plan in ('weekly', 'monthly', 'yearly'):
+                days = 365 if tx.plan == 'yearly' else (30 if tx.plan == 'monthly' else 7)
+                prof = UserProfile.objects.filter(email__iexact=tx.user_email).first()
+                if prof:
+                    prof.verified_plan = tx.plan
+                    prof.verified_until = timezone.now() + timedelta(days=days)
+                    prof.save(update_fields=['verified_plan', 'verified_until'])
         # 3. Escrow Booking Funding (Paystack verified!)
         booking = ServiceBooking.objects.filter(
             Q(paystack_reference=ref) | Q(booking_code=ref)
@@ -3756,9 +3757,10 @@ def booking_action_view(request, booking_id):
                 reference=f'FEE-{booking.booking_code}',
                 defaults={
                     'user_email': booking.customer_email,
-                    'plan': f'escrow_fee_{float(fee_pct):.1f}pct',
+                    'plan': 'escrow_fee_5pct',
                     'provider': 'paystack',
-                    'amount_usd': fee_usd,
+                    'amount_minor': int((fee_usd * 100).quantize(Decimal('1'))),
+                    'currency': 'USD',
                     'status': 'paid',
                     'verified_at': timezone.now(),
                 },
@@ -3908,10 +3910,11 @@ def booking_pay_init_view(request, booking_id):
 
         PaymentTransaction.objects.create(
             user_email=payer_email,
-            plan=f'escrow_{booking.booking_code}',
+            plan='escrow',
             provider='paystack',
             reference=ref,
-            amount_usd=budget_usd,
+            amount_minor=max(100, int((charge_amount * 100).quantize(Decimal('1')))),
+            currency=charge_currency,
             status='pending',
         )
         return Response({
