@@ -3615,6 +3615,27 @@ def _mark_booking_escrow_paid(booking: ServiceBooking, reference: str):
     return booking
 
 
+_BOOKING_CURRENCY_RATES = {
+    'USD': Decimal('1'),
+    'NGN': Decimal(os.environ.get('USD_TO_NGN_RATE', '1480')),
+    'GHS': Decimal('15.5'),
+    'KES': Decimal('130'),
+    'ZAR': Decimal('18.5'),
+    'XOF': Decimal('605'),
+    'GBP': Decimal('0.79'),
+    'EUR': Decimal('0.92'),
+    'CAD': Decimal('1.36'),
+    'AUD': Decimal('1.53'),
+    'AED': Decimal('3.67'),
+    'INR': Decimal('84'),
+    'UGX': Decimal('3700'),
+    'TZS': Decimal('2650'),
+    'RWF': Decimal('1350'),
+    'EGP': Decimal('49'),
+    'BRL': Decimal('5.7'),
+}
+
+
 @api_view(['GET', 'POST'])
 def bookings_list_create_view(request):
     if request.method == 'GET':
@@ -3633,8 +3654,22 @@ def bookings_list_create_view(request):
     desc = (request.data.get('service_description') or '').strip()
     location = (request.data.get('location') or 'Global').strip()
     schedule_slot = (request.data.get('schedule_slot') or 'Today (Express)').strip()
+    req_currency = (request.data.get('currency') or 'USD').strip().upper()
+    rate = _BOOKING_CURRENCY_RATES.get(req_currency, Decimal('1'))
+
+    amount_local = Decimal('0.00')
     try:
-        budget_usd = Decimal(str(request.data.get('budget_usd') or '0'))
+        if request.data.get('amount_local') not in (None, ''):
+            amount_local = Decimal(str(request.data.get('amount_local'))).quantize(Decimal('0.01'))
+    except Exception:
+        amount_local = Decimal('0.00')
+
+    try:
+        if amount_local > 0:
+            budget_usd = (amount_local / rate).quantize(Decimal('0.01'))
+        else:
+            budget_usd = Decimal(str(request.data.get('budget_usd') or '0')).quantize(Decimal('0.01'))
+            amount_local = (budget_usd * rate).quantize(Decimal('0.01'))
     except Exception:
         budget_usd = Decimal('0.00')
 
@@ -3653,6 +3688,8 @@ def bookings_list_create_view(request):
         location=location,
         schedule_slot=schedule_slot,
         budget_usd=budget_usd,
+        paid_currency=req_currency,
+        paid_amount_local=amount_local,
         status='requested',
     )
     _push_notification(
@@ -3661,7 +3698,7 @@ def bookings_list_create_view(request):
         actor_name=customer_name,
         notif_type='booking',
         title=f'📅 New Booking Request ({code})',
-        body=f'{customer_name} booked you for "{desc[:80]}" ({schedule_slot}, ${float(budget_usd):.2f}).',
+        body=f'{customer_name} booked you for "{desc[:80]}" ({schedule_slot}, {req_currency} {float(amount_local):,.2f}).',
         ref_id=code,
     )
     return Response({'success': True, 'booking': _serialize_booking(booking)}, status=status.HTTP_201_CREATED)
@@ -3681,21 +3718,31 @@ def booking_action_view(request, booking_id):
     elif action == 'negotiate':
         if booking.status in ('completed', 'cancelled'):
             return Response({'success': False, 'error': 'Cannot negotiate a completed or cancelled booking.'}, status=status.HTTP_400_BAD_REQUEST)
+        req_curr = (request.data.get('currency') or booking.paid_currency or 'USD').strip().upper()
+        rate = _BOOKING_CURRENCY_RATES.get(req_curr, Decimal('1'))
+        new_local = Decimal('0.00')
         try:
-            new_budget = Decimal(str(request.data.get('proposed_budget_usd') or '0')).quantize(Decimal('0.01'))
+            if request.data.get('proposed_amount_local') not in (None, ''):
+                new_local = Decimal(str(request.data.get('proposed_amount_local'))).quantize(Decimal('0.01'))
+                new_budget = (new_local / rate).quantize(Decimal('0.01'))
+            else:
+                new_budget = Decimal(str(request.data.get('proposed_budget_usd') or '0')).quantize(Decimal('0.01'))
+                new_local = (new_budget * rate).quantize(Decimal('0.01'))
         except Exception:
             return Response({'success': False, 'error': 'Invalid proposed price.'}, status=status.HTTP_400_BAD_REQUEST)
-        if new_budget <= 0:
+        if new_local <= 0 and new_budget <= 0:
             return Response({'success': False, 'error': 'Proposed price must be greater than 0.'}, status=status.HTTP_400_BAD_REQUEST)
         note = (request.data.get('note') or '').strip()[:240]
         is_artisan_actor = actor_email and actor_email == (booking.artisan_email or '').lower()
         booking.budget_usd = new_budget
-        booking.negotiation_note = note or f'Counter-offer: ${float(new_budget):.2f}'
+        booking.paid_currency = req_curr
+        booking.paid_amount_local = new_local
+        booking.negotiation_note = note or f'Counter-offer: {req_curr} {float(new_local):,.2f}'
         booking.artisan_agreed = bool(is_artisan_actor)
         booking.client_agreed = not bool(is_artisan_actor)
         if booking.status == 'accepted':
             booking.status = 'requested'
-        booking.save(update_fields=['budget_usd', 'negotiation_note', 'artisan_agreed', 'client_agreed', 'status'])
+        booking.save(update_fields=['budget_usd', 'paid_currency', 'paid_amount_local', 'negotiation_note', 'artisan_agreed', 'client_agreed', 'status'])
         recipient = booking.customer_email if is_artisan_actor else booking.artisan_email
         sender_name = booking.artisan_name if is_artisan_actor else booking.customer_name
         _push_notification(
@@ -3704,7 +3751,7 @@ def booking_action_view(request, booking_id):
             actor_name=sender_name,
             notif_type='booking',
             title=f'💬 Price Counter-Offer ({booking.booking_code})',
-            body=f'{sender_name} proposed ${float(new_budget):.2f}. Open Escrow Vault to agree or counter-offer.',
+            body=f'{sender_name} proposed {req_curr} {float(new_local):,.2f}. Open Escrow Vault to agree or counter-offer.',
             ref_id=booking.booking_code,
         )
     elif action == 'agree':
@@ -3817,32 +3864,48 @@ def booking_pay_init_view(request, booking_id):
     if not paystack_key:
         return Response({'success': False, 'error': 'Paystack is not configured on the server yet.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-    req_currency = (request.data.get('currency') or 'NGN').strip().upper()
-    currency_rates = {
-        'USD': Decimal('1'),
-        'NGN': Decimal(os.environ.get('USD_TO_NGN_RATE', '1550')),
-        'GHS': Decimal('15.5'),
-        'KES': Decimal('130'),
-        'ZAR': Decimal('18.5'),
-        'XOF': Decimal('605'),
-        'GBP': Decimal('0.79'),
-        'EUR': Decimal('0.92'),
-        'CAD': Decimal('1.38'),
-        'AUD': Decimal('1.53'),
-        'AED': Decimal('3.67'),
-        'INR': Decimal('84'),
-        'UGX': Decimal('3700'),
-        'TZS': Decimal('2650'),
-        'RWF': Decimal('1350'),
-        'EGP': Decimal('49'),
-        'BRL': Decimal('5.7'),
-    }
-    local_amount = (budget_usd * currency_rates.get(req_currency, Decimal('1'))).quantize(Decimal('0.01'))
+    req_currency = (request.data.get('currency') or booking.paid_currency or 'NGN').strip().upper()
+    currency_rates = _BOOKING_CURRENCY_RATES
     paystack_supported = {'NGN', 'GHS', 'ZAR', 'KES', 'USD', 'XOF'}
-    charge_currency = req_currency if req_currency in paystack_supported else 'NGN'
-    charge_amount = local_amount if charge_currency == req_currency else (
-        budget_usd * currency_rates['NGN']
-    ).quantize(Decimal('0.01'))
+
+    # Use the EXACT local amount typed by the user (never double-multiply Naira by 1,550!)
+    explicit_local = Decimal('0.00')
+    try:
+        if request.data.get('amount_local') not in (None, ''):
+            explicit_local = Decimal(str(request.data.get('amount_local'))).quantize(Decimal('0.01'))
+    except Exception:
+        explicit_local = Decimal('0.00')
+
+    stored_local = Decimal(booking.paid_amount_local or 0).quantize(Decimal('0.01'))
+    stored_curr = (booking.paid_currency or '').strip().upper()
+
+    if explicit_local > 0:
+        local_amount = explicit_local
+        local_curr = req_currency
+    elif stored_local > 0 and stored_curr:
+        local_amount = stored_local
+        local_curr = stored_curr
+    else:
+        local_curr = req_currency
+        local_amount = (budget_usd * currency_rates.get(req_currency, Decimal('1'))).quantize(Decimal('0.01'))
+
+    if local_curr in paystack_supported:
+        charge_currency = local_curr
+        charge_amount = local_amount
+    else:
+        # Convert non-Paystack currency (e.g. GBP/EUR) into NGN via USD
+        usd_equiv = (local_amount / currency_rates.get(local_curr, Decimal('1'))).quantize(Decimal('0.01'))
+        charge_currency = 'NGN'
+        charge_amount = (usd_equiv * currency_rates['NGN']).quantize(Decimal('0.01'))
+
+    if charge_currency == 'NGN' and charge_amount < Decimal('100'):
+        return Response(
+            {
+                'success': False,
+                'error': f'Paystack minimum in Nigeria is ₦100 (current price is ₦{float(charge_amount):,.2f}). Tap Negotiate Price to set at least ₦100.',
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     ref = f'LF-ESC-{booking.id}-{secrets.token_hex(4).upper()}'
     payer_email = (request.data.get('email') or booking.customer_email or '').strip().lower()
@@ -4601,44 +4664,49 @@ def localfix_ai_ask_view(request):
         else 'No specific user filter matched; remind the user they can search or browse Nearby/Worldwide Map to find fixers.'
     )
 
-    # 1. If GEMINI_API_KEY is configured on Render, answer with live Gemini (2.5 Flash -> 2.0 Flash fallback)
-    gemini_key = os.environ.get('GEMINI_API_KEY', '').strip()
+    # 1. Real Conversational AI (Gemini 2.5/2.0/1.5 Flash -> Groq Llama 3.3 -> OpenAI)
+    gemini_key = (
+        os.environ.get('GEMINI_API_KEY')
+        or os.environ.get('GOOGLE_API_KEY')
+        or ''
+    ).strip().strip('"').strip("'")
+    groq_key = (os.environ.get('GROQ_API_KEY') or '').strip().strip('"').strip("'")
+    openai_key = (os.environ.get('OPENAI_API_KEY') or '').strip().strip('"').strip("'")
+    ai_debug = 'no_llm_key_configured'
+
+    system_context = (
+        'You are LocalFix AI — a brilliant, natural, conversational AI assistant (just like ChatGPT/Gemini) built into BOTH the LocalFix Mobile App and the LocalFix Website. '
+        'IMPORTANT: Respond intelligently, warmly, and directly to EVERYTHING the user asks — NEVER give a robotic menu or refuse normal questions! '
+        'You can answer: '
+        '(1) ANY general question in the world (science, math, history, sports, business, writing, coding, cooking, health info, everyday advice, jokes, translations); '
+        '(2) ALL repair & fix questions (plumbing, electrical, solar/inverter, AC/HVAC, fridge, auto mechanic, generator, phone/laptop/TV, carpentry, painting, welding, masonry, appliances, DIY troubleshooting & safety); '
+        '(3) Recommending REAL registered LocalFix users/artisans from our live database below whenever someone needs a fixer; '
+        '(4) Everything about BOTH the LocalFix Mobile App and LocalFix Website. '
+        f'Current User: {user_name} | Role: {role} | Location: {city} | Currency: {currency}. '
+        f'Live Platform Stats: {total_pros} registered artisans/fixers, {total_users} total members, {total_posts} live repair posts. '
+        f'{rec_context_str}\n\n'
+        'LOCALFIX APP & WEBSITE FACTS (use when asked about LocalFix):\n'
+        f'- Escrow & {fee_pct:.1f}% Fee: Anyone can enter their own price in their local currency and negotiate freely. Once agreed, Client taps "Pay & Fund Escrow" to pay via Paystack (unlocking the official Paystack-verified PDF Receipt). When finished, ONLY the Client taps "Release & Complete": LocalFix keeps {fee_pct:.1f}% and credits {100.0 - fee_pct:.1f}% to the Artisan Wallet.\n'
+        '- Live Streams & Paid Fix Gifts: 24 animated Fix Gifts with custom music (zero free coins; buy coins via Paystack in 20+ currencies; TikTok-style 70% streamer / 30% LocalFix split; bank withdrawal with 4-digit PIN).\n'
+        '- Features: Facebook-style Profiles with 4-column video grid & past video comments, Nearby & Worldwide Live GPS Map, Voice/Video Calls with ringtones, Marketplace with regional pricing, AI KYC Verification ($5 fee), Cloudinary fast video/photo CDN, and LocalFix Website sync.'
+    )
+
     if gemini_key:
-        system_context = (
-            'You are LocalFix AI, the official expert repair & platform assistant across BOTH the LocalFix Mobile App (Android/iOS) and the LocalFix Website. '
-            'You answer EVERY question about: (A) all home, auto, electrical, solar, plumbing, AC/HVAC, phone/laptop, appliance, carpentry, welding, masonry, generator, and DIY/professional repairs; '
-            '(B) recommending real registered LocalFix users/artisans from our live database; '
-            '(C) every feature of BOTH the LocalFix Mobile App and the LocalFix Website. '
-            f'Current User: {user_name} | Role: {role} | Location: {city} | Currency: {currency}. '
-            f'Live Platform Stats: {total_pros} registered artisans/fixers, {total_users} total members, {total_posts} live repair posts. '
-            f'{rec_context_str}\n\n'
-            'COMPLETE LOCALFIX MOBILE APP & WEBSITE KNOWLEDGE BASE:\n'
-            '1) BOOKING & NEGOTIATION: Tap the orange "Book" button on any Home post, Watch reel, Search result, Nearby/Worldwide Map card, Chat header, AI Recommendation Card, or User Profile (or on the Website booking page). Negotiate price freely in Escrow Vault until both Client and Artisan agree.\n'
-            f'2) REAL PAYSTACK ESCROW & {fee_pct:.1f}% PLATFORM FEE: Negotiation is free. Once both sides agree on the price, the Client clicks "Pay & Fund Escrow" and pays securely via Paystack (in their regional currency). Funds are locked safely in LocalFix Escrow custody. Official PDF Payment Receipts unlock ONLY after Paystack verifies payment. When the job is done, ONLY the Client clicks "Confirm Complete & Release Funds": LocalFix retains {fee_pct:.1f}% Escrow protection fee and releases {100.0 - fee_pct:.1f}% to the Artisan\'s withdrawable Wallet.\n'
-            '3) PAID LIVE GIFTS & COINS (TIKTOK-STYLE 70/30 SPLIT): There are NO free coins. Users buy coins via Paystack in 20+ regional currencies (NGN, USD, GBP, EUR, GHS, KES, ZAR, etc.). 24 animated Fix & Trade gifts with custom music jingles (10 to 50,000 coins). Streamers receive 70% of gift value into their Wallet; LocalFix retains 30%. Artisans/Streamers withdraw to their Bank Account via Paystack (with account name lookup + 4-digit Withdrawal Security PIN).\n'
-            '4) PROFILES, 4-COLUMN VIDEO GRID & PAST VIDEO COMMENTS: Tap ANY user anywhere (App or Website) to view their full Facebook-style profile, online/last-seen status, trade, city, bio, verified badge, Book/Chat/Follow buttons, and 4-column grid of all their past videos & posts with full Likes and Comments.\n'
-            '5) NEARBY & WORLDWIDE LIVE GPS MAP: Switch between Nearby Map (local artisans around your GPS, with wide map view + continuous GPS auto-update) and Worldwide (all LocalFix users globally). Filter by All, My Team, or Following.\n'
-            '6) LIVE STREAMING, 4-PLAYER JOINT VIDEO & VOICE ROOMS: Solo Live, Joint Video (up to 4 fixers in 2x2 grid + PK battle), and Voice Group Calls by Fixer Group.\n'
-            '7) CALLS & CHAT: Only chatted people appear on the Chat list. Real 2-way WebRTC voice & video calls with echo cancellation, custom ringtones, full-screen incoming call alerts, voice notes, and photo/video sharing.\n'
-            '8) MARKETPLACE: Buy, sell, or rent tools & equipment with automatic regional currency pricing.\n'
-            '9) AI KYC VERIFICATION & BADGES: Submit Government ID + selfie ($5 local equivalent fee) for AI-assisted verification + Admin approval to unlock the Verified Badge.\n'
-            '10) LOCALFIX WEBSITE + MOBILE APP SYNC: The LocalFix Website lets clients & businesses discover artisans, view profiles, use AI Triage, book services, fund Escrow, track dispatch, mediate disputes, and download the Mobile APK — all synced with the LocalFix ecosystem.\n'
-            '11) FIXES-ONLY POLICY: Only real repair/fix/trade content is allowed (Strike 1 warning -> Strike 2 7-day lock -> Strike 3 30-day lock).\n'
-            'Be concise, helpful, practical, and friendly. Always mention recommended users when provided above.'
-        )
-        for model_name in ('gemini-2.5-flash', 'gemini-2.0-flash'):
+        ai_debug = 'gemini_attempted'
+        for model_name in ('gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-1.5-flash'):
             try:
                 body = json.dumps({
-                    'contents': [{'parts': [{'text': f'{system_context}\n\nUser Question: {question}'}]}],
-                    'generationConfig': {'temperature': 0.35, 'maxOutputTokens': 750},
+                    'system_instruction': {'parts': [{'text': system_context}]},
+                    'contents': [{'role': 'user', 'parts': [{'text': question}]}],
+                    'generationConfig': {'temperature': 0.55, 'maxOutputTokens': 900},
                 }).encode('utf-8')
                 req = urllib.request.Request(
                     f'https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}',
                     data=body,
-                    headers={'Content-Type': 'application/json'},
+                    headers={'Content-Type': 'application/json', 'User-Agent': 'LocalFix-Backend/1.0'},
                     method='POST',
                 )
-                with urllib.request.urlopen(req, timeout=14) as resp:
+                with urllib.request.urlopen(req, timeout=16) as resp:
                     gdata = json.loads(resp.read().decode('utf-8'))
                 answer = gdata['candidates'][0]['content']['parts'][0]['text'].strip()
                 if answer:
@@ -4648,8 +4716,84 @@ def localfix_ai_ask_view(request):
                         'engine': model_name,
                         'recommended_users': recommended_users,
                     })
-            except Exception:
+            except urllib.error.HTTPError as he:
+                err_txt = he.read().decode('utf-8', errors='ignore')[:180]
+                ai_debug = f'{model_name}_http_{he.code}:{err_txt}'
+                print(f'[LocalFix AI] {ai_debug}')
                 continue
+            except Exception as exc:
+                ai_debug = f'{model_name}_err:{str(exc)[:140]}'
+                print(f'[LocalFix AI] {ai_debug}')
+                continue
+
+    if groq_key:
+        try:
+            body = json.dumps({
+                'model': 'llama-3.3-70b-versatile',
+                'messages': [
+                    {'role': 'system', 'content': system_context},
+                    {'role': 'user', 'content': question},
+                ],
+                'temperature': 0.55,
+                'max_tokens': 900,
+            }).encode('utf-8')
+            req = urllib.request.Request(
+                'https://api.groq.com/openai/v1/chat/completions',
+                data=body,
+                headers={
+                    'Authorization': f'Bearer {groq_key}',
+                    'Content-Type': 'application/json',
+                    'User-Agent': 'LocalFix-Backend/1.0',
+                },
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=16) as resp:
+                odata = json.loads(resp.read().decode('utf-8'))
+            answer = odata['choices'][0]['message']['content'].strip()
+            if answer:
+                return Response({
+                    'success': True,
+                    'answer': answer,
+                    'engine': 'groq_llama_3_3_70b',
+                    'recommended_users': recommended_users,
+                })
+        except Exception as exc:
+            ai_debug = f'groq_err:{str(exc)[:140]}'
+            print(f'[LocalFix AI] {ai_debug}')
+
+    if openai_key:
+        try:
+            body = json.dumps({
+                'model': 'gpt-4o-mini',
+                'messages': [
+                    {'role': 'system', 'content': system_context},
+                    {'role': 'user', 'content': question},
+                ],
+                'temperature': 0.55,
+                'max_tokens': 900,
+            }).encode('utf-8')
+            req = urllib.request.Request(
+                'https://api.openai.com/v1/chat/completions',
+                data=body,
+                headers={
+                    'Authorization': f'Bearer {openai_key}',
+                    'Content-Type': 'application/json',
+                },
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=16) as resp:
+                odata = json.loads(resp.read().decode('utf-8'))
+            answer = odata['choices'][0]['message']['content'].strip()
+            if answer:
+                return Response({
+                    'success': True,
+                    'answer': answer,
+                    'engine': 'openai_gpt4o_mini',
+                    'recommended_users': recommended_users,
+                })
+        except Exception as exc:
+            ai_debug = f'openai_err:{str(exc)[:140]}'
+            print(f'[LocalFix AI] {ai_debug}')
 
     # 2. Built-in Comprehensive LocalFix Expert AI Engine (App + Website + ALL Fixes + Live User Recommendations)
     q = question.lower()
@@ -4800,5 +4944,6 @@ def localfix_ai_ask_view(request):
         'success': True,
         'answer': answer,
         'engine': 'localfix_expert_ai',
+        'ai_debug': ai_debug,
         'recommended_users': recommended_users,
     })
