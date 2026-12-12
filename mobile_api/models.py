@@ -410,6 +410,11 @@ class ServiceBooking(models.Model):
     artisan_agreed = models.BooleanField(default=False)
     negotiation_note = models.CharField(max_length=240, blank=True, default='')
     status = models.CharField(max_length=24, default='requested')  # requested, accepted, escrow_funded, completed, cancelled
+    paystack_reference = models.CharField(max_length=120, blank=True, default='', db_index=True)
+    escrow_paid = models.BooleanField(default=False)
+    paid_currency = models.CharField(max_length=12, blank=True, default='USD')
+    paid_amount_local = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    paid_at = models.DateTimeField(null=True, blank=True)
     rating = models.PositiveSmallIntegerField(null=True, blank=True)
     review_text = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)

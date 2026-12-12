@@ -3518,11 +3518,12 @@ def paystack_webhook_view(request):
                 prof.verified_plan = tx.plan
                 prof.verified_until = timezone.now() + timedelta(days=days)
                 prof.save(update_fields=['verified_plan', 'verified_until'])
-        # 3. Escrow Booking Funding
-        booking = ServiceBooking.objects.filter(booking_code=ref).first()
-        if booking and booking.status in ('requested', 'accepted'):
-            booking.status = 'escrow_funded'
-            booking.save(update_fields=['status'])
+        # 3. Escrow Booking Funding (Paystack verified!)
+        booking = ServiceBooking.objects.filter(
+            Q(paystack_reference=ref) | Q(booking_code=ref)
+        ).first()
+        if booking and not booking.escrow_paid:
+            _mark_booking_escrow_paid(booking, ref)
 
     return Response({'received': True})
 
@@ -3563,10 +3564,54 @@ def _serialize_booking(b):
         'artisan_agreed': bool(b.artisan_agreed),
         'negotiation_note': b.negotiation_note or '',
         'status': b.status,
+        'escrow_paid': bool(b.escrow_paid),
+        'paystack_reference': b.paystack_reference or '',
+        'paid_currency': b.paid_currency or 'USD',
+        'paid_amount_local': float(b.paid_amount_local or 0),
+        'paid_at': b.paid_at.isoformat() if b.paid_at else None,
+        'receipt_available': bool(b.escrow_paid and b.status in ('escrow_funded', 'completed')),
         'rating': b.rating,
         'review_text': b.review_text,
         'created_at': b.created_at.isoformat(),
     }
+
+
+def _mark_booking_escrow_paid(booking: ServiceBooking, reference: str):
+    """Marks a ServiceBooking as Paystack-paid & Escrow-funded, unlocking PDF receipts."""
+    if booking.escrow_paid and booking.status in ('escrow_funded', 'completed'):
+        return booking
+    booking.escrow_paid = True
+    booking.paystack_reference = reference or booking.paystack_reference
+    booking.paid_at = booking.paid_at or timezone.now()
+    booking.client_agreed = True
+    booking.artisan_agreed = True
+    if booking.status in ('requested', 'accepted'):
+        booking.status = 'escrow_funded'
+    booking.save(
+        update_fields=[
+            'escrow_paid',
+            'paystack_reference',
+            'paid_at',
+            'client_agreed',
+            'artisan_agreed',
+            'status',
+        ]
+    )
+    tx = PaymentTransaction.objects.filter(reference=booking.paystack_reference).first()
+    if tx and tx.status != 'paid':
+        tx.status = 'paid'
+        tx.verified_at = timezone.now()
+        tx.save(update_fields=['status', 'verified_at'])
+    _push_notification(
+        recipient_email=booking.artisan_email,
+        actor_email=booking.customer_email,
+        actor_name=booking.customer_name,
+        notif_type='booking',
+        title=f'🔐 Escrow Funded via Paystack ({booking.booking_code})',
+        body=f'{booking.customer_name} locked ${float(booking.budget_usd):.2f} safely in LocalFix Escrow (Ref: {booking.paystack_reference}). You can start work now!',
+        ref_id=booking.booking_code,
+    )
+    return booking
 
 
 @api_view(['GET', 'POST'])
@@ -3671,6 +3716,16 @@ def booking_action_view(request, booking_id):
             booking.status = 'accepted'
         booking.save(update_fields=['client_agreed', 'artisan_agreed', 'status'])
     elif action == 'fund_escrow':
+        # Real Paystack payment is strictly required before Escrow can be funded!
+        if not booking.escrow_paid:
+            return Response(
+                {
+                    'success': False,
+                    'requires_payment': True,
+                    'error': 'Payment required: please complete Paystack Checkout to fund Escrow and unlock your official PDF receipt.',
+                },
+                status=status.HTTP_402_PAYMENT_REQUIRED,
+            )
         booking.status = 'escrow_funded'
         booking.client_agreed = True
         booking.artisan_agreed = True
@@ -3678,6 +3733,15 @@ def booking_action_view(request, booking_id):
     elif action == 'complete':
         if actor_email and booking.customer_email and actor_email != booking.customer_email.lower():
             return Response({'success': False, 'error': 'Only the Client can mark the job complete and release Escrow funds.'}, status=status.HTTP_403_FORBIDDEN)
+        if not booking.escrow_paid or booking.status != 'escrow_funded':
+            return Response(
+                {
+                    'success': False,
+                    'requires_payment': True,
+                    'error': 'Cannot release funds: Escrow has not been funded via Paystack yet. Complete Paystack Escrow payment first.',
+                },
+                status=status.HTTP_402_PAYMENT_REQUIRED,
+            )
         was_completed = (booking.status == 'completed')
         booking.status = 'completed'
         booking.save(update_fields=['status'])
@@ -3687,10 +3751,25 @@ def booking_action_view(request, booking_id):
             fee_usd = (budget * fee_pct / Decimal('100')).quantize(Decimal('0.01'))
             net_usd = (budget - fee_usd).quantize(Decimal('0.01'))
             net_coins = int((net_usd * Decimal('100')).quantize(Decimal('1')))
+            # Record LocalFix's 5% platform fee revenue in PaymentTransaction for Admin accounting
+            PaymentTransaction.objects.get_or_create(
+                reference=f'FEE-{booking.booking_code}',
+                defaults={
+                    'user_email': booking.customer_email,
+                    'plan': f'escrow_fee_{float(fee_pct):.1f}pct',
+                    'provider': 'paystack',
+                    'amount_usd': fee_usd,
+                    'status': 'paid',
+                    'verified_at': timezone.now(),
+                },
+            )
             artisan_prof = UserProfile.objects.filter(email__iexact=booking.artisan_email).first()
             if artisan_prof and net_coins > 0:
                 artisan_prof.wallet_coins = int(artisan_prof.wallet_coins or 0) + net_coins
-                artisan_prof.save(update_fields=['wallet_coins'])
+                artisan_prof.wallet_balance_usd = (
+                    Decimal(str(artisan_prof.wallet_balance_usd or 0)) + net_usd
+                ).quantize(Decimal('0.01'))
+                artisan_prof.save(update_fields=['wallet_coins', 'wallet_balance_usd'])
                 _push_notification(
                     recipient_email=booking.artisan_email,
                     actor_email=booking.customer_email,
@@ -3710,24 +3789,227 @@ def booking_action_view(request, booking_id):
             rating = 5
         booking.rating = rating
         booking.review_text = (request.data.get('review_text') or '').strip()[:400]
-        booking.status = 'completed'
-        booking.save(update_fields=['rating', 'review_text', 'status'])
+        booking.save(update_fields=['rating', 'review_text'])
     else:
         return Response({'success': False, 'error': 'Invalid action.'}, status=status.HTTP_400_BAD_REQUEST)
 
     return Response({'success': True, 'booking': _serialize_booking(booking)})
 
 
+@api_view(['POST'])
+def booking_pay_init_view(request, booking_id):
+    """Initialize real Paystack Checkout to fund a negotiated ServiceBooking Escrow (5% LocalFix fee)."""
+    booking = ServiceBooking.objects.filter(id=booking_id).first()
+    if not booking:
+        return Response({'success': False, 'error': 'Booking not found.'}, status=status.HTTP_404_NOT_FOUND)
+    if booking.escrow_paid and booking.status in ('escrow_funded', 'completed'):
+        return Response({'success': True, 'already_paid': True, 'booking': _serialize_booking(booking)})
+    if booking.status == 'cancelled':
+        return Response({'success': False, 'error': 'Cannot pay for a cancelled booking.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    budget_usd = Decimal(booking.budget_usd or 0).quantize(Decimal('0.01'))
+    if budget_usd <= 0:
+        return Response({'success': False, 'error': 'Negotiate and agree on a price greater than $0 before funding Escrow.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    paystack_key = os.environ.get('PAYSTACK_SECRET_KEY', '').strip()
+    if not paystack_key:
+        return Response({'success': False, 'error': 'Paystack is not configured on the server yet.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    req_currency = (request.data.get('currency') or 'NGN').strip().upper()
+    currency_rates = {
+        'USD': Decimal('1'),
+        'NGN': Decimal(os.environ.get('USD_TO_NGN_RATE', '1550')),
+        'GHS': Decimal('15.5'),
+        'KES': Decimal('130'),
+        'ZAR': Decimal('18.5'),
+        'XOF': Decimal('605'),
+        'GBP': Decimal('0.79'),
+        'EUR': Decimal('0.92'),
+        'CAD': Decimal('1.38'),
+        'AUD': Decimal('1.53'),
+        'AED': Decimal('3.67'),
+        'INR': Decimal('84'),
+        'UGX': Decimal('3700'),
+        'TZS': Decimal('2650'),
+        'RWF': Decimal('1350'),
+        'EGP': Decimal('49'),
+        'BRL': Decimal('5.7'),
+    }
+    local_amount = (budget_usd * currency_rates.get(req_currency, Decimal('1'))).quantize(Decimal('0.01'))
+    paystack_supported = {'NGN', 'GHS', 'ZAR', 'KES', 'USD', 'XOF'}
+    charge_currency = req_currency if req_currency in paystack_supported else 'NGN'
+    charge_amount = local_amount if charge_currency == req_currency else (
+        budget_usd * currency_rates['NGN']
+    ).quantize(Decimal('0.01'))
+
+    ref = f'LF-ESC-{booking.id}-{secrets.token_hex(4).upper()}'
+    payer_email = (request.data.get('email') or booking.customer_email or '').strip().lower()
+    fee_pct = _get_platform_fee_percent()
+    fee_usd = (budget_usd * fee_pct / Decimal('100')).quantize(Decimal('0.01'))
+    net_usd = (budget_usd - fee_usd).quantize(Decimal('0.01'))
+
+    def _call_paystack(curr, amt_decimal):
+        amount_minor = max(100, int((amt_decimal * 100).quantize(Decimal('1'))))
+        payload = json.dumps({
+            'email': payer_email,
+            'amount': amount_minor,
+            'currency': curr,
+            'reference': ref,
+            'metadata': {
+                'type': 'escrow_booking',
+                'booking_id': booking.id,
+                'booking_code': booking.booking_code,
+                'artisan_email': booking.artisan_email,
+                'platform_fee_percent': float(fee_pct),
+                'platform_fee_usd': float(fee_usd),
+                'artisan_payout_usd': float(net_usd),
+            },
+        }).encode('utf-8')
+        req = urllib.request.Request(
+            'https://api.paystack.co/transaction/initialize',
+            data=payload,
+            headers={
+                'Authorization': f'Bearer {paystack_key}',
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                'User-Agent': 'LocalFix-Backend/1.0 (https://localfix.app)',
+            },
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+
+    try:
+        try:
+            pdata = _call_paystack(charge_currency, charge_amount)
+        except urllib.error.HTTPError as http_err:
+            err_body = http_err.read().decode('utf-8', errors='ignore')
+            if charge_currency != 'NGN' and http_err.code in (400, 403):
+                charge_currency = 'NGN'
+                charge_amount = (budget_usd * currency_rates['NGN']).quantize(Decimal('0.01'))
+                pdata = _call_paystack('NGN', charge_amount)
+            else:
+                return Response(
+                    {'success': False, 'error': f'Paystack HTTP {http_err.code}: {err_body[:220]}'},
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+        auth_url = (pdata.get('data') or {}).get('authorization_url')
+        if not pdata.get('status') or not auth_url:
+            return Response(
+                {'success': False, 'error': pdata.get('message') or 'Paystack initialization failed.'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        booking.paystack_reference = ref
+        booking.paid_currency = charge_currency
+        booking.paid_amount_local = charge_amount
+        booking.client_agreed = True
+        booking.save(update_fields=['paystack_reference', 'paid_currency', 'paid_amount_local', 'client_agreed'])
+
+        PaymentTransaction.objects.create(
+            user_email=payer_email,
+            plan=f'escrow_{booking.booking_code}',
+            provider='paystack',
+            reference=ref,
+            amount_usd=budget_usd,
+            status='pending',
+        )
+        return Response({
+            'success': True,
+            'reference': ref,
+            'authorization_url': auth_url,
+            'charge_currency': charge_currency,
+            'charge_amount': float(charge_amount),
+            'budget_usd': float(budget_usd),
+            'platform_fee_percent': float(fee_pct),
+            'platform_fee_usd': float(fee_usd),
+            'artisan_payout_usd': float(net_usd),
+        })
+    except Exception as exc:
+        return Response({'success': False, 'error': f'Paystack Escrow init error: {exc}'}, status=status.HTTP_502_BAD_GATEWAY)
+
+
+@api_view(['POST'])
+def booking_pay_verify_view(request, booking_id):
+    """Verify real Paystack Escrow payment and unlock Escrow custody + PDF Receipt."""
+    booking = ServiceBooking.objects.filter(id=booking_id).first()
+    if not booking:
+        return Response({'success': False, 'error': 'Booking not found.'}, status=status.HTTP_404_NOT_FOUND)
+    if booking.escrow_paid and booking.status in ('escrow_funded', 'completed'):
+        return Response({'success': True, 'paid': True, 'booking': _serialize_booking(booking)})
+
+    ref = (request.data.get('reference') or booking.paystack_reference or '').strip()
+    if not ref:
+        return Response({'success': False, 'error': 'No Paystack reference found for this booking.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    paystack_key = os.environ.get('PAYSTACK_SECRET_KEY', '').strip()
+    if not paystack_key:
+        return Response({'success': False, 'error': 'Paystack is not configured on the server.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    try:
+        req = urllib.request.Request(
+            f'https://api.paystack.co/transaction/verify/{urllib.parse.quote(ref)}',
+            headers={
+                'Authorization': f'Bearer {paystack_key}',
+                'Accept': 'application/json',
+                'User-Agent': 'LocalFix-Backend/1.0 (https://localfix.app)',
+            },
+            method='GET',
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            pdata = json.loads(resp.read().decode('utf-8'))
+        tx_status = ((pdata.get('data') or {}).get('status') or '').lower()
+        if pdata.get('status') and tx_status == 'success':
+            _mark_booking_escrow_paid(booking, ref)
+            return Response({
+                'success': True,
+                'paid': True,
+                'message': 'Escrow funded via Paystack! Official PDF Receipt is now unlocked.',
+                'booking': _serialize_booking(booking),
+            })
+        return Response(
+            {
+                'success': False,
+                'paid': False,
+                'error': f'Payment not completed yet (Paystack status: {tx_status or "pending"}). Complete checkout and tap Verify again.',
+            },
+            status=status.HTTP_402_PAYMENT_REQUIRED,
+        )
+    except Exception as exc:
+        return Response({'success': False, 'error': f'Paystack verification error: {exc}'}, status=status.HTTP_502_BAD_GATEWAY)
+
+
 @api_view(['GET'])
 def booking_receipt_view(request, booking_id):
-    """Generates an official printable LocalFix Escrow Receipt (HTML or JSON)."""
+    """Generates an official printable LocalFix Escrow Receipt (HTML or JSON) ONLY after verified Paystack payment."""
     from django.http import HttpResponse
     booking = ServiceBooking.objects.filter(id=booking_id).first()
     if not booking:
         return Response({'success': False, 'error': 'Booking not found.'}, status=status.HTTP_404_NOT_FOUND)
+    if not booking.escrow_paid or booking.status not in ('escrow_funded', 'completed'):
+        if (request.query_params.get('format') or '').lower() == 'json':
+            return Response(
+                {
+                    'success': False,
+                    'error': 'Official PDF Receipt is locked until real Escrow payment is verified via Paystack.',
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        locked_html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Receipt Locked</title></head>
+        <body style="font-family:sans-serif;background:#12161F;color:#F4F6FA;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px;">
+        <div style="max-width:460px;background:#1B212E;border:1px solid #F58220;border-radius:18px;padding:28px;text-align:center;">
+          <h2 style="color:#F58220;margin-top:0;">🔒 Official Receipt Locked</h2>
+          <p style="color:#CBD5E1;line-height:1.6;">Booking <strong>{booking.booking_code}</strong> is still in negotiation and has not been funded via Paystack yet. Complete Escrow payment first to unlock your verified LocalFix PDF Receipt.</p>
+        </div></body></html>"""
+        return HttpResponse(locked_html, status=403, content_type='text/html; charset=utf-8')
     data = _serialize_booking(booking)
     if (request.query_params.get('format') or '').lower() == 'json':
         return Response({'success': True, 'receipt': data})
+
+    paid_local_line = (
+        f"<div class=\"row\"><span class=\"muted\">Paystack Verified Ref</span><strong>{data['paystack_reference']} ({data['paid_currency']} {data['paid_amount_local']:,.2f})</strong></div>"
+        if data['paystack_reference'] else ''
+    )
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -3740,10 +4022,10 @@ def booking_receipt_view(request, booking_id):
     .card {{ max-width:620px; margin:0 auto; background:#1B212E; border:1px solid #2D3648; border-radius:20px; overflow:hidden; box-shadow:0 20px 50px rgba(0,0,0,0.45); }}
     .hdr {{ background:linear-gradient(135deg,#1580D8,#0D47A1); padding:22px 24px; border-bottom:3px solid #F58220; display:flex; justify-content:space-between; align-items:center; }}
     .hdr h1 {{ margin:0; font-size:20px; font-weight:900; }}
-    .hdr span {{ background:#F58220; color:#fff; padding:4px 10px; border-radius:999px; font-size:11px; font-weight:800; text-transform:uppercase; }}
+    .hdr span {{ background:#10B981; color:#fff; padding:4px 10px; border-radius:999px; font-size:11px; font-weight:800; text-transform:uppercase; }}
     .body {{ padding:24px; }}
-    .row {{ display:flex; justify-content:space-between; padding:10px 0; border-bottom:1px solid #2D3648; font-size:14px; }}
-    .row strong {{ color:#FFFFFF; }}
+    .row {{ display:flex; justify-content:space-between; padding:10px 0; border-bottom:1px solid #2D3648; font-size:14px; gap:12px; }}
+    .row strong {{ color:#FFFFFF; text-align:right; }}
     .muted {{ color:#94A3B8; }}
     .total {{ background:#242B3A; border-radius:14px; padding:14px 16px; margin-top:16px; }}
     .btn {{ display:inline-block; margin-top:18px; background:#1580D8; color:#fff; border:none; padding:11px 20px; border-radius:12px; font-weight:800; cursor:pointer; font-size:14px; }}
@@ -3754,20 +4036,21 @@ def booking_receipt_view(request, booking_id):
   <div class="card">
     <div class="hdr">
       <div>
-        <h1>LocalFix Escrow Receipt</h1>
-        <div style="font-size:12px;opacity:.85;margin-top:3px;">Ref: {data['booking_code']} · {data['created_at'][:10]}</div>
+        <h1>LocalFix Official Escrow Receipt</h1>
+        <div style="font-size:12px;opacity:.85;margin-top:3px;">Ref: {data['booking_code']} · Paid: {(data['paid_at'] or data['created_at'])[:10]}</div>
       </div>
-      <span>{data['status'].replace('_',' ')}</span>
+      <span>✔ PAYSTACK VERIFIED · {data['status'].replace('_',' ')}</span>
     </div>
     <div class="body">
       <div class="row"><span class="muted">Client</span><strong>{data['customer_name']} ({data['customer_email']})</strong></div>
       <div class="row"><span class="muted">Artisan / Fixer</span><strong>{data['artisan_name']} · {data['artisan_trade']}</strong></div>
       <div class="row"><span class="muted">Service</span><strong>{data['service_description']}</strong></div>
       <div class="row"><span class="muted">Location & Slot</span><strong>{data['location']} · {data['schedule_slot']}</strong></div>
+      {paid_local_line}
       <div class="total">
-        <div class="row" style="border:none;padding:4px 0;"><span class="muted">Gross Job Amount</span><strong>${data['budget_usd']:.2f} USD</strong></div>
-        <div class="row" style="border:none;padding:4px 0;"><span class="muted">LocalFix Escrow Fee ({data['platform_fee_percent']:.1f}%)</span><strong>-${data['platform_fee_usd']:.2f} USD</strong></div>
-        <div class="row" style="border:none;padding:6px 0 0;font-size:16px;"><span style="color:#38BDF8;font-weight:800;">Artisan Net Payout</span><strong style="color:#10B981;">${data['artisan_payout_usd']:.2f} USD</strong></div>
+        <div class="row" style="border:none;padding:4px 0;"><span class="muted">Total Paid via Paystack</span><strong>${data['budget_usd']:.2f} USD</strong></div>
+        <div class="row" style="border:none;padding:4px 0;"><span class="muted">LocalFix Escrow Protection Fee ({data['platform_fee_percent']:.1f}%)</span><strong style="color:#F58220;">-${data['platform_fee_usd']:.2f} USD</strong></div>
+        <div class="row" style="border:none;padding:6px 0 0;font-size:16px;"><span style="color:#38BDF8;font-weight:800;">Artisan Net Payout (95%)</span><strong style="color:#10B981;">${data['artisan_payout_usd']:.2f} USD</strong></div>
       </div>
       <button class="btn" onclick="window.print()">Print / Save as PDF</button>
     </div>
@@ -4192,6 +4475,99 @@ def marketplace_rent_request_view(request, listing_id):
 
 # ---- LOCALFIX AI ASSISTANT (CLIENT & ARTISAN EXPERT CONCIERGE) ----
 
+def _find_recommended_users_for_ai(question: str, city: str = ''):
+    """Query live UserProfile records to recommend real users/artisans matching the user's question."""
+    q = (question or '').lower()
+    city_clean = (city or '').strip()
+    if city_clean.lower() in ('your area', 'global', 'worldwide', 'unknown', ''):
+        city_clean = ''
+
+    trade_map = {
+        'plumb': ['plumb', 'pipe', 'leak', 'water', 'toilet', 'sink', 'tap', 'drain', 'pump', 'borehole', 'bathroom'],
+        'electr': ['electr', 'wiring', 'breaker', 'socket', 'light', 'fuse', 'panel', 'switch', 'power', 'spark'],
+        'solar': ['solar', 'inverter', 'battery', 'panel', 'charge controller', 'lithium'],
+        'ac': ['ac', 'hvac', 'aircon', 'air condition', 'cooling', 'fridge', 'freezer', 'refrigerator', 'compressor'],
+        'mechanic': ['car', 'auto', 'mechanic', 'engine', 'brake', 'gearbox', 'radiator', 'tyre', 'tire', 'vehicle'],
+        'generator': ['generator', 'gen ', 'mikano', 'perkins', 'carburetor', 'starter'],
+        'phone': ['phone', 'iphone', 'android', 'screen', 'charging port', 'laptop', 'computer', 'pc', 'tv', 'electronics', 'tech'],
+        'carpent': ['wood', 'door', 'furniture', 'cabinet', 'roof', 'ceiling', 'wardrobe', 'chair', 'table', 'carpent'],
+        'paint': ['paint', 'wall', 'plaster', 'pop ', 'screeding', 'coat', 'decor'],
+        'weld': ['weld', 'gate', 'iron', 'metal', 'burglary', 'steel', 'fabricat'],
+        'mason': ['tile', 'brick', 'mason', 'cement', 'concrete', 'block', 'build', 'construct'],
+        'appliance': ['washing machine', 'microwave', 'oven', 'blender', 'iron', 'fan', 'cooker', 'appliance'],
+        'locksmith': ['lock', 'key', 'padlock', 'safe', 'handle', 'hinge'],
+    }
+
+    matched_terms = []
+    for trade_key, keywords in trade_map.items():
+        if any(k in q for k in keywords):
+            matched_terms.append(trade_key)
+            matched_terms.extend([k.strip() for k in keywords[:4]])
+
+    wants_recommendation = bool(matched_terms) or any(
+        w in q for w in (
+            'recommend', 'who can', 'find me', 'suggest', 'artisan', 'fixer', 'technician',
+            'plumber', 'electrician', 'mechanic', 'carpenter', 'painter', 'welder',
+            'near me', 'best', 'users on the app', 'people on the app', 'hire', 'someone to fix',
+        )
+    )
+    if not wants_recommendation:
+        return []
+
+    qs = UserProfile.objects.all()
+    if matched_terms:
+        trade_q = Q()
+        for term in matched_terms[:12]:
+            trade_q |= (
+                Q(trade__icontains=term)
+                | Q(bio__icontains=term)
+                | Q(name__icontains=term)
+            )
+        candidates = list(qs.filter(trade_q).order_by('-is_company_verified', '-updated_at')[:12])
+    else:
+        candidates = list(qs.filter(role__iexact='artisan').order_by('-is_company_verified', '-updated_at')[:12])
+
+    # Fallback: if no trade-specific match yet, recommend available Artisans or active members on the app
+    if not candidates:
+        candidates = list(qs.filter(role__iexact='artisan').order_by('-is_company_verified', '-updated_at')[:8])
+    if not candidates:
+        candidates = list(qs.order_by('-is_company_verified', '-updated_at')[:6])
+
+    # Score by city match + verified status + Artisan role
+    def _score(p):
+        sc = 0
+        if (p.role or '').lower() == 'artisan':
+            sc += 30
+        if p.is_company_verified or (p.verified_until and p.verified_until > timezone.now()):
+            sc += 25
+        if city_clean and city_clean.lower() in (p.city or '').lower():
+            sc += 40
+        if any(tok in (p.name or '').lower() or tok in (p.trade or '').lower() for tok in q.split() if len(tok) > 2):
+            sc += 20
+        return sc
+
+    candidates.sort(key=_score, reverse=True)
+    now = timezone.now()
+    result = []
+    for p in candidates[:5]:
+        is_ver = bool(p.is_company_verified or (p.verified_until and p.verified_until > now))
+        result.append({
+            'id': p.id,
+            'name': p.name or p.email.split('@')[0],
+            'email': p.email,
+            'handle': p.handle or '',
+            'role': p.role or 'Artisan',
+            'trade': p.trade or 'Verified Fixer',
+            'city': p.city or 'Global',
+            'country': p.country_code or '',
+            'avatar_url': p.avatar_url or '',
+            'bio': (p.bio or '')[:140],
+            'is_verified': is_ver,
+            'is_company_verified': bool(p.is_company_verified),
+        })
+    return result
+
+
 @api_view(['POST'])
 def localfix_ai_ask_view(request):
     question = (request.data.get('question') or '').strip()
@@ -4203,213 +4579,223 @@ def localfix_ai_ask_view(request):
     if not question:
         return Response({'success': False, 'error': 'Please enter a question for LocalFix AI.'}, status=status.HTTP_400_BAD_REQUEST)
 
-    total_pros = UserProfile.objects.filter(role='Artisan').count()
+    total_pros = UserProfile.objects.filter(role__iexact='Artisan').count()
     total_users = UserProfile.objects.count()
     total_posts = FeedPost.objects.count()
+    fee_pct = float(_get_platform_fee_percent())
+    recommended_users = _find_recommended_users_for_ai(question, city)
 
-    # 1. If GEMINI_API_KEY is configured on Render, answer with live Gemini 2.0 Flash grounded in ALL LocalFix features!
+    rec_context_lines = []
+    for u in recommended_users:
+        badge = ' [Verified]' if u['is_verified'] else ''
+        rec_context_lines.append(
+            f"- {u['name']}{badge} | Trade: {u['trade']} | Role: {u['role']} | Location: {u['city']} | Email: {u['email']}"
+        )
+    rec_context_str = (
+        'REAL REGISTERED LOCALFIX USERS MATCHING THIS REQUEST (recommend them by name, trade, and city, and tell the user they can tap their card below to View Profile or Book!):\n'
+        + '\n'.join(rec_context_lines)
+        if rec_context_lines
+        else 'No specific user filter matched; remind the user they can search or browse Nearby/Worldwide Map to find fixers.'
+    )
+
+    # 1. If GEMINI_API_KEY is configured on Render, answer with live Gemini (2.5 Flash -> 2.0 Flash fallback)
     gemini_key = os.environ.get('GEMINI_API_KEY', '').strip()
     if gemini_key:
         system_context = (
-            'You are LocalFix AI, the official built-in expert assistant inside the LocalFix app for both Customers/Employers and Fixers/Artisans. '
-            f'User: {user_name}, Role: {role}, Location: {city}, Currency: {currency}. '
-            f'Live platform stats: {total_pros} registered fixers/artisans, {total_users} total members, {total_posts} live fix posts. '
-            'Complete LocalFix App Guide (answer ANY question about the app accurately using these facts): '
-            '1) BOOKING AN ARTISAN: Tap the orange "Book" button on any Home post, Watch video, Search result, Nearby/Worldwide Map card, Chat header, or inside any user profile. Enter what needs fixing, location, schedule (Today/Tomorrow/Weekend), and budget — it sends an Escrow-protected booking request straight to the artisan in Messenger. '
-            '2) PROFILES & 4-COLUMN VIDEO GRID: Tap ANY user avatar or name anywhere (Home, Watch, Live, Chat, Comments, Marketplace, Nearby/Worldwide Map, Search) to open their full Facebook-style profile showing online/last-seen status, trade/profession, location, phone, email, bio, stats, Book/Chat/Follow buttons, and a 4-column grid of all their videos and posts (tap any tile to play full-screen). '
-            '3) GLOBAL SEARCH BAR: Tap the Search icon (magnifying glass) in the top bar or the Search bar at the top of Home to search fixers by name, trade (Plumber, Electrician, Solar, Mechanic, Carpenter, AC Tech), city, or videos, and Book or view profiles in 1 tap. '
-            '4) NEARBY & WORLDWIDE LIVE GPS MAP: Open the Nearby/GPS tab and toggle between "Nearby Map" (local area around your GPS) and "Worldwide" (all LocalFix users across the globe). Filter by All, My Team, or Following. Tap any user to view their profile, live status, distance/ETA, or tap Book. '
-            '5) LIVE STREAMING, 4-PLAYER JOINT VIDEO & VOICE GROUP CALLS: Tap the red LIVE button in the top bar. Only currently LIVE people appear on the Live page. Before going live, pick Solo Live, Joint Video (up to 4 players in a 2x2 grid + 4-way PK battle), or Voice Group Call (audio stage for up to 8 speakers). Pick a Fixer Group (Electrical & Solar, Plumbing, Auto, Carpentry, AC, Building, Tech). Hosts can bring listeners up to talk, mute/unmute any specific person, or remove them. Tap Share to invite online users who are not in the live yet. When someone leaves, the room announces it. '
-            '6) 100% FIX GIFTS, COINS WALLET & WITHDRAWALS: Live gifts are 100% trade/fix themed (Tape Measure, Wrench, Hammer, Screwdriver, Welding Torch, Power Saw, Paint Roller, Pro Toolbox, Power Drill, Solar Panel, Heavy Crane, Service Truck, Rescue Jet, Master Workshop, Mega Excavator, Smart City Grid) with custom animations and energetic sounds. Coins earned from gifts & 4-player PK games go straight to the recipient\'s LocalFix Wallet (100 coins = $1.00 USD). Tap the Coins pill in Live to open the Wallet & Withdraw sheet and withdraw (min 500 coins / $5.00) via Bank Transfer, Mobile Money (OPay/PalmPay/M-Pesa), or PayPal. '
-            '7) WATCH REELS, HOME FEED & VIDEO DELETION: Upload repair videos via the + button. Deleting your video on Home automatically deletes it on Watch too, and deleting on Watch deletes it on Home. '
-            '8) MARKETPLACE (BUY, SELL & RENT TOOLS): Open the Marketplace tab to buy, sell, or rent tools & equipment with Escrow deposit protection. '
-            '9) ESCROW CUSTODY PROTECTION: Client payments stay safely locked in Escrow custody until work is inspected and approved (1% platform fee on completed settlement, 0% fee on cancellation refund). '
-            '10) CALLS, CHAT & STORIES: Real 2-way WebRTC voice & video calls with echo cancellation, voice notes, photos/videos in chat, message delete (long-press), 24-hour work stories with viewer list (eye icon), Follow, and Dark/Light Mode. '
-            '11) FIXES-ONLY MODERATION POLICY: Only real repair/fix/trade content is allowed. Strike 1 = warning, Strike 2 = 7-day lock, Strike 3+ = 30-day lock. '
-            '12) VERIFICATION BADGE: Gold badge for official LocalFix accounts; Verified badge for paid Weekly/Monthly/Yearly subscribers via Menu -> Profile -> Get Verified Badge. '
-            'Always answer clearly, step-by-step, and friendly. Also help with repair diagnostics, safety tips, and fair cost estimates.'
+            'You are LocalFix AI, the official expert repair & platform assistant across BOTH the LocalFix Mobile App (Android/iOS) and the LocalFix Website. '
+            'You answer EVERY question about: (A) all home, auto, electrical, solar, plumbing, AC/HVAC, phone/laptop, appliance, carpentry, welding, masonry, generator, and DIY/professional repairs; '
+            '(B) recommending real registered LocalFix users/artisans from our live database; '
+            '(C) every feature of BOTH the LocalFix Mobile App and the LocalFix Website. '
+            f'Current User: {user_name} | Role: {role} | Location: {city} | Currency: {currency}. '
+            f'Live Platform Stats: {total_pros} registered artisans/fixers, {total_users} total members, {total_posts} live repair posts. '
+            f'{rec_context_str}\n\n'
+            'COMPLETE LOCALFIX MOBILE APP & WEBSITE KNOWLEDGE BASE:\n'
+            '1) BOOKING & NEGOTIATION: Tap the orange "Book" button on any Home post, Watch reel, Search result, Nearby/Worldwide Map card, Chat header, AI Recommendation Card, or User Profile (or on the Website booking page). Negotiate price freely in Escrow Vault until both Client and Artisan agree.\n'
+            f'2) REAL PAYSTACK ESCROW & {fee_pct:.1f}% PLATFORM FEE: Negotiation is free. Once both sides agree on the price, the Client clicks "Pay & Fund Escrow" and pays securely via Paystack (in their regional currency). Funds are locked safely in LocalFix Escrow custody. Official PDF Payment Receipts unlock ONLY after Paystack verifies payment. When the job is done, ONLY the Client clicks "Confirm Complete & Release Funds": LocalFix retains {fee_pct:.1f}% Escrow protection fee and releases {100.0 - fee_pct:.1f}% to the Artisan\'s withdrawable Wallet.\n'
+            '3) PAID LIVE GIFTS & COINS (TIKTOK-STYLE 70/30 SPLIT): There are NO free coins. Users buy coins via Paystack in 20+ regional currencies (NGN, USD, GBP, EUR, GHS, KES, ZAR, etc.). 24 animated Fix & Trade gifts with custom music jingles (10 to 50,000 coins). Streamers receive 70% of gift value into their Wallet; LocalFix retains 30%. Artisans/Streamers withdraw to their Bank Account via Paystack (with account name lookup + 4-digit Withdrawal Security PIN).\n'
+            '4) PROFILES, 4-COLUMN VIDEO GRID & PAST VIDEO COMMENTS: Tap ANY user anywhere (App or Website) to view their full Facebook-style profile, online/last-seen status, trade, city, bio, verified badge, Book/Chat/Follow buttons, and 4-column grid of all their past videos & posts with full Likes and Comments.\n'
+            '5) NEARBY & WORLDWIDE LIVE GPS MAP: Switch between Nearby Map (local artisans around your GPS, with wide map view + continuous GPS auto-update) and Worldwide (all LocalFix users globally). Filter by All, My Team, or Following.\n'
+            '6) LIVE STREAMING, 4-PLAYER JOINT VIDEO & VOICE ROOMS: Solo Live, Joint Video (up to 4 fixers in 2x2 grid + PK battle), and Voice Group Calls by Fixer Group.\n'
+            '7) CALLS & CHAT: Only chatted people appear on the Chat list. Real 2-way WebRTC voice & video calls with echo cancellation, custom ringtones, full-screen incoming call alerts, voice notes, and photo/video sharing.\n'
+            '8) MARKETPLACE: Buy, sell, or rent tools & equipment with automatic regional currency pricing.\n'
+            '9) AI KYC VERIFICATION & BADGES: Submit Government ID + selfie ($5 local equivalent fee) for AI-assisted verification + Admin approval to unlock the Verified Badge.\n'
+            '10) LOCALFIX WEBSITE + MOBILE APP SYNC: The LocalFix Website lets clients & businesses discover artisans, view profiles, use AI Triage, book services, fund Escrow, track dispatch, mediate disputes, and download the Mobile APK — all synced with the LocalFix ecosystem.\n'
+            '11) FIXES-ONLY POLICY: Only real repair/fix/trade content is allowed (Strike 1 warning -> Strike 2 7-day lock -> Strike 3 30-day lock).\n'
+            'Be concise, helpful, practical, and friendly. Always mention recommended users when provided above.'
         )
-        try:
-            body = json.dumps({
-                'contents': [{'parts': [{'text': f'{system_context}\n\nUser Question: {question}'}]}],
-                'generationConfig': {'temperature': 0.35, 'maxOutputTokens': 600},
-            }).encode('utf-8')
-            req = urllib.request.Request(
-                f'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={gemini_key}',
-                data=body,
-                headers={'Content-Type': 'application/json'},
-                method='POST',
-            )
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                gdata = json.loads(resp.read().decode('utf-8'))
-            answer = gdata['candidates'][0]['content']['parts'][0]['text'].strip()
-            if answer:
-                return Response({'success': True, 'answer': answer, 'engine': 'gemini'})
-        except Exception:
-            pass
+        for model_name in ('gemini-2.5-flash', 'gemini-2.0-flash'):
+            try:
+                body = json.dumps({
+                    'contents': [{'parts': [{'text': f'{system_context}\n\nUser Question: {question}'}]}],
+                    'generationConfig': {'temperature': 0.35, 'maxOutputTokens': 750},
+                }).encode('utf-8')
+                req = urllib.request.Request(
+                    f'https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}',
+                    data=body,
+                    headers={'Content-Type': 'application/json'},
+                    method='POST',
+                )
+                with urllib.request.urlopen(req, timeout=14) as resp:
+                    gdata = json.loads(resp.read().decode('utf-8'))
+                answer = gdata['candidates'][0]['content']['parts'][0]['text'].strip()
+                if answer:
+                    return Response({
+                        'success': True,
+                        'answer': answer,
+                        'engine': model_name,
+                        'recommended_users': recommended_users,
+                    })
+            except Exception:
+                continue
 
-    # 2. Built-in Comprehensive LocalFix Expert AI Engine (works 100% 24/7 with zero external API keys!)
+    # 2. Built-in Comprehensive LocalFix Expert AI Engine (App + Website + ALL Fixes + Live User Recommendations)
     q = question.lower()
     if any(w in q for w in ('book', 'hire', 'appointment', 'schedule', 'quote', 'request service')):
         answer = (
-            "📅 **How to Book an Artisan / Fixer on LocalFix:**\n"
-            "• You can tap the orange **Book** button anywhere you see a fixer — on **Home posts**, **Watch videos**, **Search results**, **Nearby/Worldwide Map cards**, **Chat header**, or inside **their Profile**.\n"
-            "• Fill in what needs to be fixed, your location, preferred time (**Today Express / Tomorrow / Weekend**), and your proposed budget.\n"
-            "• Tap **Confirm & Send Booking Request** — it sends your booking directly to the fixer in Messenger with **Escrow Protection** ready!"
+            "📅 **How to Book an Artisan on LocalFix (App & Website):**\n"
+            "• Tap the orange **Book** button anywhere — on **Home posts**, **Watch reels**, **Search**, **Nearby/Worldwide Map**, **Chat header**, **AI Recommendations**, or **any User Profile** (and on the LocalFix Website Booking page).\n"
+            "• Negotiate the price freely inside **Escrow Vault** until both Client and Artisan agree.\n"
+            f"• Once agreed, tap **Pay & Fund Escrow** to pay safely via **Paystack** — your official PDF Receipt unlocks immediately, and LocalFix protects the job with a transparent **{fee_pct:.1f}% Escrow fee**!"
+        )
+    elif any(w in q for w in ('escrow', 'safe', 'money', 'scam', 'refund', 'dispute', 'milestone', 'fee', 'percentage', '5%', 'receipt', 'pdf')):
+        answer = (
+            f"🔐 **How LocalFix Escrow, {fee_pct:.1f}% Fee & Official PDF Receipts Work:**\n"
+            "• **Step 1 — Negotiate (Free):** Client & Artisan agree on the job price in Escrow Vault. No PDF receipt is issued during negotiation.\n"
+            "• **Step 2 — Pay & Fund Escrow via Paystack:** Client pays the agreed price securely via Paystack in their local currency. Funds stay locked safely in LocalFix Escrow custody and the **Paystack-Verified Payment Receipt (PDF)** unlocks immediately.\n"
+            f"• **Step 3 — Complete & Release:** Only the Client can tap **Confirm Complete & Release Funds**. LocalFix keeps **{fee_pct:.1f}%** for Escrow protection and credits **{100.0 - fee_pct:.1f}%** straight to the Artisan's withdrawable Wallet (plus unlocks the **Final Completion Receipt PDF**!)."
         )
     elif any(w in q for w in ('withdraw', 'wallet', 'coin', 'payout', 'game', 'win', 'earn', 'cash out', 'bank', 'paypal', 'mobile money', 'topup', 'top up', 'buy coin', 'pin')):
         answer = (
-            f"💸 **Buy Coins, Live Winnings & Bank Withdrawals ({currency}):**\n"
-            "• **Buy Coins in Any Country's Currency**: Open **Live** and tap **Buy Coins 🪙**. Prices automatically match your current country (Nigeria ₦ NGN, UK £ GBP, Germany/EU € EUR, USA $ USD, Ghana GH₵, Kenya KSh, South Africa R, etc.) — tap the country flag pill at the top anytime to switch countries or tap **Auto GPS**!\n"
-            "• **Earn Coins**: Every Fix Gift you receive on Live and every 4-player PK game win adds coins straight to your LocalFix Wallet (**100 coins = $1.00 USD** equivalent).\n"
-            "• **Withdraw with 4-Digit PIN**: Tap the **🪙 Coins** pill in Live → choose **Bank Transfer** (pick your Paystack-verified bank & tap **Verify** to auto-fill your account name), **Mobile Money** (OPay/PalmPay/M-Pesa), or **PayPal** → enter your **4-Digit Withdrawal Security PIN** (min **500 coins**) and submit!"
+            f"💸 **Coins, Paid Live Gifts & Bank Withdrawals ({currency}):**\n"
+            "• **Zero Free Coins:** Users buy coins via **Paystack** in 20+ regional currencies (NGN, USD, GBP, EUR, GHS, KES, ZAR, etc.) — tap **Buy Coins 🪙** in Live.\n"
+            "• **TikTok-Style 70/30 Split:** Streamers earn **70%** of every Fix Gift value into their Wallet (100 coins = $1.00 USD), and LocalFix keeps **30%**.\n"
+            "• **Withdraw to Bank:** Open your Wallet → select your bank & verify account name → enter your **4-Digit Withdrawal Security PIN** to cash out!"
         )
-    elif any(w in q for w in ('live', 'stream', '4 player', 'multiplayer', 'pk', 'battle', 'voice group', 'voice call', 'joint video', 'mute', 'fixer group', 'gift', 'invite')):
+    elif any(w in q for w in ('live', 'stream', '4 player', 'multiplayer', 'pk', 'battle', 'voice group', 'joint video', 'mute', 'fixer group', 'gift', 'invite')):
         answer = (
-            "🔴 **LocalFix LIVE, 4-Player Joint Video, Voice Group Call & Fix Gifts:**\n"
-            "• **Go Live**: Tap the red **LIVE** pill in the top bar. Choose **Solo Live**, **Joint Video (up to 4 players in a 2×2 grid + 4-way PK Battle)**, or **Voice Group Call** (audio stage for up to 8 speakers).\n"
-            "• **Fixer Groups**: Pick your trade group (*Electrical & Solar, Plumbing, Auto, Carpentry, AC, Building, Tech*) and browse live rooms by Fixer Group.\n"
-            "• **Host Controls**: Bring viewers up on stage, **Mute / Unmute any specific person**, or remove them from stage.\n"
-            "• **Share to Online Users**: Tap **Share** inside Live to invite online LocalFix users who aren't in the room yet.\n"
-            "• **100% Fix Gifts**: Send animated trade gifts (*Power Saw, Rescue Jet, Wrench, Hammer, Welding Torch, Service Truck, Heavy Crane, Master Workshop*, etc.) with energetic sounds!"
+            "🔴 **LocalFix LIVE, 4-Player Joint Video & 24 Animated Fix Gifts:**\n"
+            "• Choose **Solo Live**, **Joint Video (4-way grid + PK Battle)**, or **Voice Group Call** by Fixer Group.\n"
+            "• **24 Paid Animated Fix Gifts** (10 to 50,000 coins), each with its own unique sound jingle and celebration animation.\n"
+            "• If your coin balance is too low when tapping a gift, the app takes you straight to **Buy Coins** via Paystack."
+        )
+    elif any(w in q for w in ('website', 'web', 'browser', 'desktop', 'link', 'sync')):
+        answer = (
+            "🌐 **LocalFix Website & Mobile App Together:**\n"
+            "• The **LocalFix Website** lets clients, homeowners, and businesses browse artisans, view profiles, use LocalFix AI diagnostics, book services, fund Escrow, track live dispatch, resolve disputes, and download the Mobile App.\n"
+            "• The **LocalFix Mobile App** adds live GPS Nearby/Worldwide Map, 4-player Live Streams with paid Fix Gifts, Watch Repair Reels, Voice/Video Calls with ringtones, Marketplace tool rentals, and instant Escrow Vault management."
         )
     elif any(w in q for w in ('search', 'find', 'filter', 'look for')):
         answer = (
-            "🔍 **How to Search Fixers, Users & Videos on LocalFix:**\n"
-            "• Tap the **Search icon (🔍)** in the top bar or the **Search bar at the top of Home**.\n"
-            "• Type any name, trade (*Plumber, Electrician, Solar, Mechanic, Carpenter, AC Tech*), city, or video keyword — or tap one of the quick trade chips.\n"
-            "• Tap any result to open their full profile or tap the orange **Book** button immediately!"
+            "🔍 **How to Search Fixers, Users & Videos:**\n"
+            "• Tap the **Search icon (🔍)** in the top bar (or use Search on the Website) to find fixers by name, trade, city, or repair video — and tap **Book** or **View Profile** in 1 tap."
         )
-    elif any(w in q for w in ('profile', 'grid', 'bio', 'follower', 'follow', 'about', 'view profile')):
+    elif any(w in q for w in ('profile', 'grid', 'bio', 'follower', 'follow', 'about', 'view profile', 'comment')):
         answer = (
-            "👤 **Viewing Anyone's Full Profile on LocalFix:**\n"
-            "• Tap **any user's avatar or name anywhere in the app** (Home, Watch, Live, Chat, Comments, Marketplace, Search, or Nearby/Worldwide Map).\n"
-            "• Just like Facebook, their profile shows their **Online / Last Seen status**, **Trade / Profession**, **Location**, **Phone**, **Email**, **Languages**, **Bio**, **Followers & Rating**, **Book Now**, **Chat**, **Follow**, and a **4-column grid** of all their videos & posts (tap any tile to play full-screen!)."
+            "👤 **Profiles, 4-Column Video Grid & Past Video Comments:**\n"
+            "• Tap **any user's photo or name anywhere** on the App or Website to open their full Facebook-style profile.\n"
+            "• View their online status, trade, city, verified badge, **Book / Chat / Follow** buttons, and a **4-column grid** of all their past videos — tap any past video to read & post **Likes and Comments**!"
         )
     elif any(w in q for w in ('delete', 'remove', 'upload', 'reel', 'watch', 'video', 'post')):
         answer = (
-            "🎬 **Uploading & Deleting Videos on Home and Watch:**\n"
-            "• **Upload**: Tap the **+** button in the top bar or **Share Video / Photo** on Home to publish real repair clips.\n"
-            "• **Delete Synced Everywhere**: Tap the red **Trash (Delete)** icon on your own video on **Home** or on **Watch** — deleting on Home automatically removes it from Watch too, and deleting on Watch removes it from Home!"
+            "🎬 **Uploading & Deleting Repair Videos (Cloudinary Fast CDN):**\n"
+            "• Tap **+** or **Share Video / Photo** on Home to upload real repair clips (stored fast on Cloudinary CDN).\n"
+            "• Deleting your video on **Home** automatically deletes it from **Watch** too (and vice versa)."
         )
     elif any(w in q for w in ('market', 'marketplace', 'buy', 'sell', 'rent', 'tool', 'equipment', 'listing')):
         answer = (
-            "🛠️ **LocalFix Marketplace (Buy, Sell & Rent Tools):**\n"
-            "• Open the **Marketplace** tab to browse tools, spare parts, and heavy equipment for **Sale** or **Rent**.\n"
-            "• Tap any seller's name to view their profile, **Message** them directly, or tap **Rent Now** for Escrow-protected tool rentals."
+            "🛠️ **LocalFix Marketplace (Regional Pricing):**\n"
+            "• Buy, sell, or rent repair tools and equipment in your local regional currency with Escrow deposit protection."
         )
     elif any(w in q for w in ('lock', 'ban', 'warning', 'block', 'policy', 'post rejected', 'non-fix', 'not about fix')):
         answer = (
-            "🛡️ **LocalFix Fixes-Only Policy & Account Locks:**\n"
-            "• Only photos, videos, and stories showing **real repairs, fixes, installations, tools, or trade jobs** are allowed.\n"
-            "• Off-topic posts (memes, selfies, dancing, spam, etc.) are automatically blocked and **never shown to other users**.\n"
-            "• **Strike 1**: You receive a clear warning before any lock.\n"
-            "• **Strike 2**: Your account is locked for **7 days**.\n"
-            "• **Strike 3+**: Your account is locked for **30 days (1 month)**.\n\n"
-            "Tip: Include clear repair details in your caption (e.g., *\"Solar inverter installation & wiring fix\"* or *\"Replaced leaking kitchen pipe\"*)."
+            "🛡️ **LocalFix Fixes-Only Policy:**\n"
+            "• Only real repairs, installations, tools, and trade work are allowed. Strike 1 = warning, Strike 2 = 7-day lock, Strike 3+ = 30-day lock."
         )
-    elif any(w in q for w in ('badge', 'verify', 'verified', 'premium', 'subscription', 'paystack', 'stripe')):
+    elif any(w in q for w in ('badge', 'verify', 'verified', 'kyc', 'premium', 'subscription', 'paystack')):
         answer = (
-            "✅ **How LocalFix Verification Badges Work:**\n"
-            "• **Gold Badge**: Reserved exclusively for Official LocalFix Company accounts.\n"
-            "• **Blue Verified Badge**: Available to verified Artisans & Employers through real payment checkout (**Weekly — 7 days**, **Monthly — 30 days**, or **Yearly — 365 days**).\n"
-            "• Go to **Menu → Profile → Get Verified Badge**, choose your plan, complete real payment, and tap **Verify Payment**—your badge activates automatically."
+            "✅ **AI KYC Verification & Verified Badges:**\n"
+            "• Go to **Menu → Profile → Verify Identity (KYC)**, upload your Government ID & selfie ($5 local currency fee).\n"
+            "• LocalFix AI pre-scores your submission for fast Admin approval so you earn the trusted **Verified Badge**!"
         )
     elif any(w in q for w in ('gps', 'location', 'track', 'team', 'employee', 'employer', 'map', 'nearby', 'worldwide', 'where')):
         answer = (
             f"📍 **Nearby & Worldwide Live GPS Map ({total_pros} fixers registered):**\n"
-            "• Open the **Nearby / GPS** tab and switch between **📍 Nearby Map** (shows fixers around your GPS) and **🌍 Worldwide** (zooms out to show LocalFix users across the globe).\n"
-            "• Filter by **All**, **My Team**, or **Following**.\n"
-            "• Tap any user on the map card to view their **full profile & online status**, check distance/ETA, or tap **📅 Book**!"
+            "• Open **Nearby / GPS** and switch between **Nearby Map** and **Worldwide** — use **Full Map** for a wide view, and your location & currency auto-update as you move!"
         )
-    elif any(w in q for w in ('escrow', 'safe', 'money', 'scam', 'refund', 'dispute', 'milestone', 'fee')):
+    elif any(w in q for w in ('call', 'audio', 'video call', 'chat', 'message', 'voice note', 'echo', 'ring')):
         answer = (
-            "🔐 **How LocalFix Escrow Protects Both Clients & Artisans:**\n"
-            "• **For Clients**: Your payment stays safely locked in Escrow custody until the fixer completes the job and you inspect & approve release.\n"
-            "• **Transparent Fees**: Only **1% platform fee** on successful settlement, and **0% fee (100% refund)** if a job is cancelled.\n"
-            "• Open the **Escrow** tab anytime to track milestones, release payout, or open a dispute."
+            "📞 **Chat & Live Voice/Video Calls:**\n"
+            "• Your Chat list cleanly shows only people you have chatted with.\n"
+            "• Enjoy 2-way WebRTC voice & video calls with echo cancellation, custom ringtones, full-screen incoming call alerts, voice notes, and media sharing."
         )
-    elif any(w in q for w in ('call', 'audio', 'video call', 'chat', 'message', 'voice note', 'echo')):
-        answer = (
-            "📞 **Chat, Voice Notes, Images & Live 2-Way Calls:**\n"
-            "• **Send Photos, Videos & Voice Notes**: Inside any chat, tap the **Camera**, **Video**, or **Mic** icon.\n"
-            "• **Delete a Message**: Long-press any message you sent and tap **Delete**.\n"
-            "• **Live Calls**: Tap the **Phone** or **Video** icon at the top of any chat for encrypted WebRTC calls with built-in echo cancellation, or tap the orange **Calendar** icon in the chat header to **Book** that artisan."
-        )
-    elif any(w in q for w in ('story', 'stories', 'status', 'eye', 'viewer', '24')):
-        answer = (
-            "✨ **24-Hour Work & Job Stories:**\n"
-            "• Tap **Add 24h Story** at the top of Home Feed to share a repair photo, video clip, or availability status—it auto-expires after 24 hours.\n"
-            "• Open your story and tap the **Eye icon (👁 views)** to see the exact list of users who viewed it."
-        )
-    elif any(w in q for w in ('dark', 'light', 'theme', 'color', 'login', 'sign up', 'signup', 'google', 'account', 'back', 'menu', 'setting', 'language', 'currency')):
-        answer = (
-            "⚙️ **Account, Theme, Language & App Navigation:**\n"
-            "• **Dark / Light Mode**: Tap the **Moon / Sun** icon in the top bar or toggle it in **Menu → Profile & Settings**.\n"
-            "• **Sign Up / Log In**: LocalFix uses fast, passwordless **Google Sign-In** — choose **Customer** or **Fixer** and enter your profession.\n"
-            "• **Currency & Language**: Auto-detects from your GPS location, or change it anytime in **Profile & Settings**.\n"
-            "• **Back Button**: Pressing Back returns to your previous screen or Home tab (press twice on Home to exit)."
-        )
-    elif any(w in q for w in ('what is localfix', 'about localfix', 'how does', 'how to use', 'features', 'help', 'support', 'contact')):
-        answer = (
-            f"🔧 **Welcome to LocalFix** ({total_pros} registered fixers, {total_users} members, {total_posts} live fix posts)!\n\n"
-            "Here is everything you can do in the app:\n"
-            "• **🔍 Search & Book Fixers**: Search by trade/city or tap **Book** on any fixer's post, video, profile, or map card.\n"
-            "• **📍 Nearby & Worldwide Map**: Toggle between local nearby fixers and worldwide users with live GPS & status.\n"
-            "• **🔴 Live, 4-Player Joint Video & Voice Calls**: Host video/voice rooms by Fixer Group, invite online users, receive Fix Gifts, and withdraw coin earnings to Bank/Mobile Money/PayPal.\n"
-            "• **🔐 Escrow Protection**: Safe milestone payments (1% fee on release, 0% on refund).\n"
-            "• **🛠️ Marketplace & Watch**: Buy/sell/rent tools and watch/upload repair reels.\n\n"
-            "Ask me about any specific feature or repair problem!"
-        )
-    elif any(w in q for w in ('solar', 'inverter', 'electric', 'wiring', 'breaker', 'light', 'socket', 'power')):
+    elif any(w in q for w in ('solar', 'inverter', 'electric', 'wiring', 'breaker', 'light', 'socket', 'power', 'spark')):
         answer = (
             f"⚡ **Electrical & Solar Fix Guide ({city}):**\n"
-            "• **Safety First**: Always switch off the main breaker before inspecting sockets, panels, or inverter terminals.\n"
-            "• **Common Checks**: Tripping breakers usually indicate an overloaded circuit or short; inverter low-backup often means sulfated batteries or loose DC lugs.\n"
-            "• **Typical Service Range**: Diagnostic/socket fix ~$25–$65 (or equivalent in local currency); full inverter/solar installation varies by kVA.\n"
-            "• **Next Step**: Post a photo/video of the fault on Home Feed or open **Nearby / GPS** to call a nearby Electrical & Solar pro!"
+            "• **Safety First:** Turn off the main breaker before touching any socket, wire, or inverter terminal.\n"
+            "• **Troubleshooting:** Frequent breaker trips = overloaded circuit or short; inverter not charging = check AC input breaker, fuse, or sulfated battery terminals.\n"
+            "• **Typical Cost:** Socket/breaker fix ~$20–$60; inverter/solar servicing ~$45–$150+ (in local currency)."
         )
-    elif any(w in q for w in ('plumb', 'pipe', 'leak', 'water', 'toilet', 'sink', 'tap', 'drain', 'pump')):
+    elif any(w in q for w in ('plumb', 'pipe', 'leak', 'water', 'toilet', 'sink', 'tap', 'drain', 'pump', 'borehole')):
         answer = (
             f"🔧 **Plumbing & Leak Repair Guide ({city}):**\n"
-            "• **Immediate Step**: Shut off the nearest isolation valve or main water supply to prevent water damage.\n"
-            "• **Common Causes**: Worn rubber washers/cartridges (dripping taps), loose P-trap seals (under-sink leaks), or grease/hair buildup (slow drains).\n"
-            "• **Typical Service Range**: Leak/tap fix ~$20–$55; pipe replacement or water pump repair ~$50–$140.\n"
-            "• Tap **Nearby / GPS** to find and chat with a real plumber right now!"
+            "• **Immediate Step:** Close the nearest shut-off valve or main water supply right away.\n"
+            "• **Troubleshooting:** Dripping tap = worn cartridge/washer; under-sink leak = loose P-trap seal; weak water pressure = clogged aerator or failing booster pump.\n"
+            "• **Typical Cost:** Tap/leak fix ~$15–$50; pipe/pump replacement ~$45–$140."
         )
-    elif any(w in q for w in ('ac', 'hvac', 'aircon', 'cooling', 'fridge', 'freezer', 'compressor')):
+    elif any(w in q for w in ('ac', 'hvac', 'aircon', 'air condition', 'cooling', 'fridge', 'freezer', 'refrigerator', 'compressor')):
         answer = (
-            f"❄️ **AC / HVAC & Cooling Troubleshooting ({city}):**\n"
-            "• **Not Cooling**: Check if the indoor air filter is clogged with dust, verify thermostat mode is on *Cool*, and listen for whether the outdoor compressor/fan is spinning.\n"
-            "• **Water Dripping Inside**: Usually a blocked condensate drain pipe—needs flushing.\n"
-            "• **Typical Service Range**: AC servicing & coil wash ~$25–$60; refrigerant gas refill or capacitor replacement ~$45–$120.\n"
-            "• Hire a certified HVAC artisan via **Nearby / GPS** and protect payment with **Escrow**!"
+            f"❄️ **AC, Fridge & Cooling Repair Guide ({city}):**\n"
+            "• **Not Cooling:** Wash clogged indoor air filters, confirm remote is on *Cool*, and check if the outdoor condenser fan/compressor starts.\n"
+            "• **Water Leaking Inside:** Blocked condensate drain pipe — flush with clean water.\n"
+            "• **Typical Cost:** Servicing & coil wash ~$20–$55; gas top-up or capacitor replacement ~$40–$120."
         )
-    elif any(w in q for w in ('car', 'auto', 'mechanic', 'engine', 'brake', 'battery', 'generator', 'gen')):
+    elif any(w in q for w in ('car', 'auto', 'mechanic', 'engine', 'brake', 'battery', 'generator', 'gen ', 'tyre', 'tire')):
         answer = (
-            f"🚗 **Auto & Generator Repair Guide ({city}):**\n"
-            "• **Won't Start**: Check battery voltage/terminals, fuel supply, spark plug, and oil level sensor.\n"
-            "• **Overheating / Smoke**: Stop running immediately to avoid engine damage—check coolant, radiator fan, or oil level.\n"
-            "• **Pro Tip**: Upload a 10-second video of the sound/engine on LocalFix Home Feed so mechanics can diagnose it and send you a quote!"
+            f"🚗 **Auto Mechanic & Generator Repair Guide ({city}):**\n"
+            "• **Won't Start:** Check battery terminals/voltage, fuel supply, spark plug, and oil-level cutoff sensor.\n"
+            "• **Overheating / Knocking:** Shut off immediately to prevent engine damage — inspect coolant, radiator fan, and oil.\n"
+            "• **Tip:** Upload a 10-second clip of the engine sound on LocalFix Home so mechanics can quote you accurately!"
         )
-    elif role.lower() == 'artisan':
+    elif any(w in q for w in ('phone', 'iphone', 'android', 'screen', 'laptop', 'computer', 'pc', 'tv', 'electronics', 'charging')):
         answer = (
-            f"👋 Hi {user_name}! As a **LocalFix Artisan**, here's how to win more jobs in {city}:\n"
-            "1. **Upload Your Real Profile Photo** in Profile so employers recognize and trust you.\n"
-            "2. **Keep Device GPS ON** so nearby employers & clients can find you on the live map.\n"
-            "3. **Post Real Repair Videos & 24h Work Stories** (fixes-only!) so clients see your skills and **Follow** you.\n"
-            "4. **Get Verified** (Weekly/Monthly/Yearly) to stand out with the Verified Badge.\n\n"
-            "Ask me anything about pricing jobs, Escrow milestones, troubleshooting a repair, or using any LocalFix feature!"
+            f"📱 **Phone, Laptop & Electronics Fix Guide ({city}):**\n"
+            "• **Not Charging:** Clean lint from the charging port gently and test with a known-good cable/adapter before replacing the charging IC.\n"
+            "• **Cracked Screen / Liquid Spill:** Power off immediately (do NOT plug in or shake) and book a certified tech to prevent motherboard corrosion.\n"
+            "• **Typical Cost:** Charging port/battery ~$15–$45; screen replacement varies by model."
+        )
+    elif any(w in q for w in ('wood', 'door', 'furniture', 'roof', 'ceiling', 'carpent', 'paint', 'wall', 'weld', 'gate', 'tile', 'mason', 'lock', 'washing machine', 'microwave', 'appliance')):
+        answer = (
+            f"🧰 **Home, Carpentry, Welding, Painting & Appliance Fix Guide ({city}):**\n"
+            "• Take 2 clear photos or a 10-second video of the damaged area (door hinge, gate weld, roof leak, wall crack, or appliance fault).\n"
+            "• Share measurements or appliance model number when booking so your LocalFix artisan brings the exact replacement parts.\n"
+            "• Always lock payment in **LocalFix Escrow (Paystack)** so funds are only released when you inspect and approve the completed work!"
+        )
+    elif recommended_users:
+        answer = (
+            f"🔎 **Here are real LocalFix users & artisans I found for you ({city}):**\n"
+            "Tap any recommended user below to **View their Profile**, check their past repair videos & reviews, or **Book** them with Paystack Escrow protection!"
         )
     else:
         answer = (
-            f"👋 Hi {user_name}! I'm **LocalFix AI**—here to help both Clients and Artisans in {city} ({total_pros} registered pros, {total_posts} live fix posts).\n\n"
-            "You can ask me:\n"
-            "• **Repair help & cost estimates** (Electrical, Solar, Plumbing, AC/HVAC, Auto, Generators, Carpentry)\n"
-            "• **How to hire safely with Escrow Custody**\n"
-            "• **How Employer \"My Team\" & Worldwide GPS Tracking work**\n"
-            "• **Verification Badges, 24h Stories, Voice Notes, Live Calls, or Fixes-Only Policy**\n\n"
-            "What repair or LocalFix question can I help you with right now?"
+            f"👋 Hi {user_name}! I'm **LocalFix AI** — your complete expert for **all repairs/fixes**, **recommending real users on the app**, and **everything about the LocalFix Mobile App & Website** ({total_pros} artisans, {total_users} members, {total_posts} live fix posts).\n\n"
+            "Try asking me:\n"
+            "• *\"Recommend a plumber or electrician near me\"*\n"
+            "• *\"My AC is blowing warm air — how do I fix it?\"*\n"
+            "• *\"How does the 5% Escrow & Paystack PDF receipt work?\"*\n"
+            "• *\"How do I buy coins, go Live, or withdraw to my bank?\"*"
         )
 
-    return Response({'success': True, 'answer': answer, 'engine': 'localfix_expert_ai'})
+    if recommended_users and 'Recommended LocalFix' not in answer:
+        rec_lines = ['\n\n👷 **Recommended LocalFix Users:**']
+        for u in recommended_users[:4]:
+            v = ' ✅' if u['is_verified'] else ''
+            rec_lines.append(f"• **{u['name']}**{v} — {u['trade']} ({u['city']})")
+        rec_lines.append('Tap any card below to **View Profile** or **Book** directly!')
+        answer = answer + '\n'.join(rec_lines)
+
+    return Response({
+        'success': True,
+        'answer': answer,
+        'engine': 'localfix_expert_ai',
+        'recommended_users': recommended_users,
+    })
